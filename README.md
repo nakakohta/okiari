@@ -46,13 +46,21 @@ docker compose up --build
 
 ## レンタルサーバーへの配信
 
-Docker Compose と HTTPS リバースプロキシが利用できるレンタルサーバーを想定しています。本番用のコンテナは Vite の静的ファイルを配信し、API と WebSocket を FastAPI に転送します。ルートの `.env` に外部 Supabase の設定を入れ、サーバー上で次を実行します。
+Docker Engine と Docker Compose 2.24.4 以降が使える Ubuntu VPS が対象です。リポジトリ直下の `.env` に Supabase の設定を入れ、必要なマイグレーションを適用します。
+
+新規に HTTPS で公開する場合は、ドメインの DNS を VPS に向け、TCP 80・443 番を開けます。両ポートが空いている状態で次を実行すると、Caddy が TLS 証明書を取得・更新します。
 
 ```sh
-docker compose --env-file .env -f docker-compose.prod.yml up --build -d
+sudo bash deploy-rental-server.sh app.example.com
 ```
 
-サーバー上のヘルスチェックは `http://127.0.0.1:8080/health` です。ホスト側のリバースプロキシで公開ドメインの TLS 証明書を設定し、すべてのパスを `http://127.0.0.1:8080` に転送します。`/ws/` への転送には WebSocket のアップグレードを許可してください。`APP_PORT` を変更した場合は転送先のポートも合わせます。公開後は `https://公開ドメイン/health` で疎通を確認できます。
+既存の HTTPS リバースプロキシを使う場合は、すべてのパスを `http://127.0.0.1:8080` に転送し、`/ws/` の WebSocket アップグレードを許可します。
+
+```sh
+sudo bash deploy-rental-server.sh --existing-proxy
+```
+
+公開後は `https://公開ドメイン/health` で疎通を確認できます。更新時はソースを更新し、初回と同じコマンドを再実行します。
 
 フロントエンドの Supabase URL と publishable key を変更した場合は再ビルドします。`SUPABASE_SERVICE_ROLE_KEY` はバックエンドの実行環境だけに渡されます。
 
