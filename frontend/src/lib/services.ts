@@ -190,6 +190,9 @@ export const boardService = {
     const { data } = await api.patch<T>(`/boards/${board}/${resource}/${id}`, { values })
     return data
   },
+  async preview(board: BoardKey, payload: object) {
+    await api.post(`/boards/${board}/live/preview`, payload)
+  },
   async remove(board: BoardKey, resource: BoardResource, id: number) {
     await api.delete(`/boards/${board}/${resource}/${id}`)
   },

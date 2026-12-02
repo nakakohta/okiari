@@ -53,6 +53,7 @@ WRITE_FIELDS: dict[str, set[str]] = {
 
 SOFT_DELETE_RESOURCES = {"d-rows", "md-rows", "md-columns", "mf-sections", "mf-rows", "mf-containers", "m-rows"}
 POSTGRES_INTEGER_MAX = 2_147_483_647
+BOARD_STORE_FIELDS = {"mf-sections": "store_id", "m-rows": "store_id", "md-rows": "booth"}
 IMMUTABLE_FIELDS = {
     "d-rows": {"store_id", "scope"},
     "md-rows": {"floor_group"},
@@ -207,7 +208,13 @@ def _require_write(current_user: AuthenticatedUser, resource: str, values: dict,
         raise forbidden()
     if resource == "md-columns" and current_user.role_code == "sub_leader":
         raise forbidden("Only admin or leader can change table structure")
-    _require_store_edit(current_user, _resource_store(resource, values, existing))
+    store_id = _resource_store(resource, values, existing)
+    store_field = BOARD_STORE_FIELDS.get(resource)
+    if existing and store_field and store_field in values and values[store_field] != existing.get(store_field):
+        original_store_id = _resource_store(resource, {}, existing)
+        if original_store_id is not None and original_store_id != store_id:
+            _require_store_edit(current_user, original_store_id)
+    _require_store_edit(current_user, store_id)
     if current_user.role_code == "sub_leader" and existing:
         if resource == "d-rows":
             field_to_column = {"item_name": "name", "max_quantity": "max_quantity", "requested_quantity": "requested_quantity", "note": "note", "status": "status"}
@@ -295,7 +302,12 @@ def update_resource(key: str, resource: str, row_id: int, payload: ResourcePaylo
     values = _validate_values(resource, payload.values, create=False)
     _require_write(current_user, resource, values, existing)
     values.update({"updated_by": current_user.auth_user_id, "updated_at": _now()})
-    updated = response_single(supabase.table(table).update(values).eq("id", row_id).select("*").execute(), "Row could not be updated")
+    query = supabase.table(table).update(values).eq("id", row_id)
+    store_field = BOARD_STORE_FIELDS.get(resource)
+    if store_field and current_user.role_code == "sub_leader":
+        original = existing[store_field]
+        query = query.is_(store_field, "null") if original is None else query.eq(store_field, original)
+    updated = response_single(query.select("*").execute(), "Row could not be updated")
     if resource == "m-rows":
         _inventory_replace(updated, current_user.auth_user_id)
     if {"is_confirmed", "store_id", "booth"} & set(payload.values):

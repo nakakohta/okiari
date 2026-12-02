@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # OkiAri - Ubuntu Server / VirtualBox deployment
-# Prerequisites: source files in /opt/okiari and populated /opt/okiari/.env
+# Prerequisites: source files, populated .env, and a certificate trusted by the browsers.
 set -Eeuo pipefail
 
 APP_DIR=/opt/okiari
 COMPOSE_FILE=docker-compose.vm.yml
 
 if (( EUID != 0 )); then
-  echo 'エラー: sudo bash setup-okiari-vm.sh で実行してください。' >&2
+  echo 'エラー: sudo bash setup-okiari-vm.sh <証明書PEM> <秘密鍵PEM> で実行してください。' >&2
   exit 1
 fi
+
+if (( $# != 2 )) || [[ ! "$1" =~ ^/[A-Za-z0-9_./-]+$ || ! "$2" =~ ^/[A-Za-z0-9_./-]+$ || ! -r "$1" || ! -r "$2" ]]; then
+  echo 'エラー: 証明書と秘密鍵の読み取り可能な絶対パスを指定してください。' >&2
+  exit 1
+fi
+TLS_CERTIFICATE=$1
+TLS_CERTIFICATE_KEY=$2
 
 # Fail before changing the host when required application settings are missing.
 python3 - "$APP_DIR" "$COMPOSE_FILE" <<'PY'
@@ -59,7 +66,15 @@ chmod 600 "$APP_DIR/.env"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y nginx ca-certificates curl
+apt-get install -y nginx ca-certificates curl openssl
+
+openssl x509 -in "$TLS_CERTIFICATE" -noout -checkend 0 >/dev/null
+certificate_public_key=$(openssl x509 -in "$TLS_CERTIFICATE" -noout -pubkey)
+private_public_key=$(openssl pkey -in "$TLS_CERTIFICATE_KEY" -passin pass: -pubout)
+if [[ "$certificate_public_key" != "$private_public_key" ]]; then
+  echo 'エラー: 証明書と秘密鍵が一致しません。' >&2
+  exit 1
+fi
 
 # Install Docker Engine only on VMs where Docker is not present.
 if ! command -v docker >/dev/null 2>&1; then
@@ -85,16 +100,26 @@ systemctl enable --now docker
 cd "$APP_DIR"
 docker compose -p okiari-vm --env-file .env -f "$COMPOSE_FILE" up --build -d
 
-# Configure the host Nginx as the HTTP reverse proxy.
+# Terminate HTTPS on the host. Port 80 serves only the HTTPS redirect.
 mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
 if [[ -f /etc/nginx/sites-available/okiari ]]; then
   cp -a /etc/nginx/sites-available/okiari "/etc/nginx/sites-available/okiari.bak.$(date +%Y%m%d%H%M%S)"
 fi
-cat > /etc/nginx/sites-available/okiari <<'NGINX'
+{
+cat <<'NGINX'
 server {
     listen 80;
     server_name _;
+    return 308 https://$host$request_uri;
+}
 
+server {
+    listen 443 ssl;
+    server_name _;
+    ssl_protocols TLSv1.2 TLSv1.3;
+NGINX
+printf '    ssl_certificate %s;\n    ssl_certificate_key %s;\n' "$TLS_CERTIFICATE" "$TLS_CERTIFICATE_KEY"
+cat <<'NGINX'
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
@@ -108,15 +133,17 @@ server {
     }
 }
 NGINX
+} > /etc/nginx/sites-available/okiari
 ln -sfn /etc/nginx/sites-available/okiari /etc/nginx/sites-enabled/okiari
 rm -f /etc/nginx/sites-enabled/default
 systemctl enable nginx
 systemctl restart nginx
 
-# Open HTTP only when UFW is installed; do not enable UFW automatically.
+# Do not enable UFW automatically.
 if command -v ufw >/dev/null 2>&1; then
   ufw allow 80/tcp
+  ufw allow 443/tcp
 fi
 
-printf '\n構築処理が終了しました。Windowsから http://<UbuntuのIPアドレス>/ にアクセスしてください。\n'
-printf 'VirtualBoxがNAT接続の場合は、ホストポート8080→ゲストポート80の転送設定が必要です。\n'
+printf '\n構築処理が終了しました。Windowsから https://<証明書のホスト名>/ にアクセスしてください。\n'
+printf 'VirtualBoxがNAT接続の場合は、ホストポート443からゲストポート443への転送設定が必要です。\n'

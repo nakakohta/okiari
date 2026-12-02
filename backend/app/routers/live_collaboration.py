@@ -8,13 +8,17 @@ import json
 import logging
 import secrets
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field as dataclass_field
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.auth import AuthenticatedUser, CurrentUser
+from app.core.auth import AuthenticatedUser, BusinessEditorUser, CurrentUser
 from app.core.db import get_user_profile
 from app.core.errors import bad_request, forbidden, not_found
 from app.routers.collaborative import (
@@ -29,7 +33,7 @@ from app.routers.collaborative import (
     create_resource,
     update_resource,
 )
-from app.supabase_client import supabase
+from app.supabase_client import broadcast_live_field, supabase
 
 router = APIRouter(tags=["live collaboration"])
 logger = logging.getLogger("uvicorn.error")
@@ -59,6 +63,25 @@ LIVE_FIELDS: dict[str, set[str]] = {
 }
 NUMERIC_FIELDS = {"max_quantity", "requested_quantity", "quantity", "expected_quantity", "actual_quantity"}
 MAX_FIELD_LENGTH = 10_000
+MAX_PREVIEW_CLOCK_SKEW = 300_000_000  # Revisions are measured in microseconds.
+
+
+class PreviewCell(BaseModel):
+    row_id: int = Field(strict=True, gt=0)
+    column_id: int = Field(strict=True, gt=0)
+
+
+class LiveFieldPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource: str
+    recordId: int = Field(strict=True, ge=0)
+    field: str
+    value: str | int | None
+    revision: int = Field(strict=True, gt=0)
+    clientId: str = Field(min_length=1, max_length=100)
+    clientSeq: int = Field(strict=True, gt=0, le=POSTGRES_INTEGER_MAX)
+    relations: PreviewCell | None = None
 
 
 def _b64encode(value: bytes) -> str:
@@ -218,6 +241,12 @@ class Connection:
     send_lock: asyncio.Lock = dataclass_field(default_factory=asyncio.Lock)
 
 
+@dataclass
+class ReceiveLock:
+    lock: asyncio.Lock = dataclass_field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class LiveCollaborationManager:
     def __init__(self) -> None:
         self._connections: dict[str, set[Connection]] = {}
@@ -226,12 +255,12 @@ class LiveCollaborationManager:
         self._board_keys: dict[int, str] = {}
         self._next_revision: dict[int, int] = {}
         self._loaded_boards: set[int] = set()
-        self._receive_locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+        self._receive_locks: dict[tuple[Any, ...], ReceiveLock] = {}
         self._live_tasks: dict[tuple[int, str, int, str], asyncio.Task[None]] = {}
         self._canonical_tasks: dict[tuple[int, str, int, str], asyncio.Task[None]] = {}
         self._canonical_started: dict[tuple[int, str, int, str], float] = {}
         self._canonical_due: dict[tuple[int, str, int, str], float] = {}
-        self._authorization_cache: dict[tuple[Any, ...], tuple[float, int, int]] = {}
+        self._authorization_cache: dict[tuple[Any, ...], tuple[float, int, int, dict[str, int]]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     async def _load_board(self, board_key: str) -> int:
@@ -430,6 +459,20 @@ class LiveCollaborationManager:
                     )
                 await asyncio.sleep(min(8.0, 2 ** min(retry, 3)))
 
+    @asynccontextmanager
+    async def _serialize_edit(self, key: tuple[Any, ...]) -> AsyncIterator[None]:
+        entry = self._receive_locks.get(key)
+        if entry is None:
+            entry = self._receive_locks[key] = ReceiveLock()
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if not entry.users:
+                del self._receive_locks[key]
+
     async def edit(self, board_key: str, connection: Connection, message: dict[str, Any]) -> None:
         if message.get("board") != board_key:
             raise bad_request("Live edit board does not match the connection")
@@ -441,6 +484,7 @@ class LiveCollaborationManager:
         if (
             not isinstance(resource, str)
             or not isinstance(field, str)
+            or field not in LIVE_FIELDS.get(resource, ())
             or not isinstance(record_id, int)
             or isinstance(record_id, bool)
         ):
@@ -453,7 +497,14 @@ class LiveCollaborationManager:
             or not 1 <= client_seq <= POSTGRES_INTEGER_MAX
         ):
             raise bad_request("Invalid client sequence")
-        relations = message.get("relations") if isinstance(message.get("relations"), dict) else {}
+        relations = {}
+        if resource == "md-cells" and record_id <= 0:
+            record_id = 0
+            coords = message.get("relations")
+            if not isinstance(coords, dict):
+                raise bad_request("Meal drink cell coordinates are required")
+            if all(type(coords.get(key)) is int and coords[key] > 0 for key in ("row_id", "column_id")):
+                relations = {key: coords[key] for key in ("row_id", "column_id")}
         _canonical_value(field, message.get("value"))
         logical_record = (
             (relations.get("row_id"), relations.get("column_id"))
@@ -461,8 +512,7 @@ class LiveCollaborationManager:
             else record_id
         )
         receive_key = (board_key, resource, logical_record, field)
-        receive_lock = self._receive_locks.setdefault(receive_key, asyncio.Lock())
-        async with receive_lock:
+        async with self._serialize_edit(receive_key):
             cache_key = (
                 connection.user.auth_user_id,
                 board_key,
@@ -474,9 +524,9 @@ class LiveCollaborationManager:
             )
             cached = self._authorization_cache.get(cache_key)
             if cached and cached[0] > time.monotonic():
-                board_id, record_id = cached[1], cached[2]
+                _, board_id, record_id, relations = cached
             else:
-                board, _, record_id, _ = await asyncio.to_thread(
+                board, existing, record_id, _ = await asyncio.to_thread(
                     _resolve_edit,
                     board_key,
                     connection.user,
@@ -487,10 +537,13 @@ class LiveCollaborationManager:
                     relations,
                 )
                 board_id = int(board["id"])
+                if resource == "md-cells":
+                    relations = {key: int(existing[key]) for key in ("row_id", "column_id")}
                 self._authorization_cache[cache_key] = (
                     time.monotonic() + AUTHORIZATION_CACHE_SECONDS,
                     board_id,
                     record_id,
+                    relations,
                 )
             key = (board_id, resource, record_id, field)
             self._next_revision[board_id] = self._next_revision.get(board_id, 0) + 1
@@ -825,6 +878,45 @@ def collaboration_ticket(board_key: str, current_user: AuthenticatedUser) -> dic
     }
 
 
+@router.post("/boards/{board_key}/live/preview", status_code=204)
+def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: BusinessEditorUser) -> None:
+    table, _ = _resource(payload.resource, board_key)
+    if payload.field not in LIVE_FIELDS.get(payload.resource, ()):
+        raise bad_request("This field does not support live editing")
+    if payload.revision > time.time_ns() // 1_000 + MAX_PREVIEW_CLOCK_SKEW:
+        raise bad_request("Invalid live revision")
+    board = _board(board_key)
+    value = _canonical_value(payload.field, payload.value)
+    relations = None
+    if payload.resource == "md-cells" and payload.recordId == 0:
+        if payload.relations is None:
+            raise bad_request("Meal drink cell coordinates are required")
+        relations = payload.relations.model_dump()
+        row = _row("mdtable_rows", relations["row_id"])
+        column = _row("mdtable_columns", relations["column_id"])
+        if any(item["board_id"] != board["id"] or item.get("deleted_at") for item in (row, column)):
+            raise not_found("Row or column not found")
+        if row["floor_group"] != column["floor_group"]:
+            raise bad_request("Row and column must share a floor")
+        _require_write(current_user, payload.resource, {**relations, payload.field: value})
+    else:
+        if not payload.recordId:
+            raise bad_request("A row identifier is required")
+        existing = _row(table, payload.recordId)
+        if existing["board_id"] != board["id"] or existing.get("deleted_at"):
+            raise not_found("Row not found")
+        if payload.resource == "md-cells":
+            relations = {key: existing[key] for key in ("row_id", "column_id")}
+        _require_write(current_user, payload.resource, {payload.field: value}, existing)
+    message = payload.model_dump(exclude={"relations"})
+    if relations is not None:
+        message["relations"] = relations
+    try:
+        broadcast_live_field(board_key, {**message, "type": "field_changed"})
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Live preview could not be sent") from exc
+
+
 @router.websocket("/ws/boards/{board_key}")
 async def collaboration_websocket(websocket: WebSocket, board_key: str) -> None:
     await websocket.accept()
@@ -841,11 +933,15 @@ async def collaboration_websocket(websocket: WebSocket, board_key: str) -> None:
         await manager.connect(board_key, connection)
 
         receive_task = asyncio.create_task(websocket.receive_json())
+        loop = asyncio.get_running_loop()
+        next_auth_check = loop.time() + AUTH_RECHECK_SECONDS
         while True:
-            done, _ = await asyncio.wait({receive_task}, timeout=AUTH_RECHECK_SECONDS)
-            if not done:
+            done, _ = await asyncio.wait({receive_task}, timeout=max(0, next_auth_check - loop.time()))
+            if loop.time() >= next_auth_check:
                 connection.user = await asyncio.to_thread(_current_user, user_id)
                 manager.invalidate_authorization(user_id)
+                next_auth_check = loop.time() + AUTH_RECHECK_SECONDS
+            if not done:
                 continue
             message = receive_task.result()
             receive_task = asyncio.create_task(websocket.receive_json())

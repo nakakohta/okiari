@@ -41,6 +41,26 @@ class ThreadLocalSupabaseClient:
 
 supabase = ThreadLocalSupabaseClient(supabase_url, service_role_key)
 
+_realtime_http = httpx.Client(timeout=5.0)
+
+
+def broadcast_live_field(board_key: str, payload: dict[str, Any]) -> None:
+    headers = {"apikey": service_role_key}
+    if service_role_key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {service_role_key}"
+    response = _realtime_http.post(
+        f"{supabase_url.rstrip('/')}/realtime/v1/api/broadcast",
+        headers=headers,
+        json={"messages": [{
+            "topic": f"board:{board_key}:preview",
+            "event": "field_changed",
+            "private": True,
+            "payload": payload,
+        }]},
+    )
+    response.raise_for_status()
+
+
 # Keep one verifier so the project's public signing keys stay cached in-process.
 # get_claims verifies asymmetric JWTs locally after the first JWKS fetch instead
 # of making every authenticated API request wait on Supabase Auth.

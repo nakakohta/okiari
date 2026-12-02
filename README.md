@@ -56,6 +56,16 @@ docker compose --env-file .env -f docker-compose.prod.yml up --build -d
 
 Nginx 以外の静的ホスティングを使う場合は `npm run build` で生成される `frontend/dist` を配信します。Vue Router の画面パスを `index.html` にフォールバックさせ、API と `/ws/` を FastAPI に転送してください。API が別のオリジンにある場合は、ビルド時に `VITE_API_BASE_URL` を FastAPI の公開 URL に設定します。
 
+共同編集のプレビューを更新する際は、新しい FastAPI とフロントエンドを、Supabase の Realtime 送信制限マイグレーションと同じリリースで反映してください。Edge Functions を公開している環境では `private-workspace-api` も更新してください。
+
+Ubuntu VM 向けの `setup-okiari-vm.sh` には、アクセスに使うホスト名に対応し、利用者のブラウザーが信頼する証明書と秘密鍵を PEM 形式の絶対パスで渡します。
+
+```sh
+sudo bash setup-okiari-vm.sh /path/to/fullchain.pem /path/to/privkey.pem
+```
+
+VM のアプリは HTTPS の 443 番ポートで利用できます。80 番ポートは HTTPS に転送します。
+
 ## 検証
 
 ```sh

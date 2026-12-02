@@ -126,13 +126,16 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   }
 
   function broadcast(change: LiveFieldChange) {
+    const key = fieldKey(change.resource, change.recordId, change.field, change.relations)
     if (!ready || !channel) {
-      queued.set(fieldKey(change.resource, change.recordId, change.field, change.relations), change)
+      queued.set(key, change)
       return
     }
-    void channel.send({ type: 'broadcast', event: 'field_changed', payload: change }).then((status) => {
-      if (status !== 'ok' && change.revision === revisions.get(fieldKey(change.resource, change.recordId, change.field, change.relations))) {
-        queued.set(fieldKey(change.resource, change.recordId, change.field, change.relations), change)
+    const { type: _type, ...preview } = change
+    void boardService.preview(board, preview).catch((error: unknown) => {
+      const status = isAxiosError(error) ? error.response?.status : undefined
+      if ((status === undefined || status >= 500) && change.revision === revisions.get(key)) {
+        queued.set(key, change)
       }
     })
   }
@@ -298,7 +301,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     const { data } = await supabase.auth.getSession()
     if (data.session?.access_token) await supabase.realtime.setAuth(data.session.access_token)
     channel = supabase
-      .channel(`board:${board}:live`, { config: { private: true, broadcast: { ack: true } } })
+      .channel(`board:${board}:preview`, { config: { private: true } })
       .on('broadcast', { event: 'field_changed' }, (message) => processChange(message.payload as LiveFieldChange))
       .subscribe((status, error) => {
         if (status === 'SUBSCRIBED') {

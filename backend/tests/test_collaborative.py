@@ -64,6 +64,18 @@ class CollaborativePermissionTests(unittest.TestCase):
             _require_write(user("viewer"), "m-rows", {"actual_quantity": 1})
         self.assertEqual(context.exception.status_code, 403)
 
+    @patch("app.routers.collaborative._allowed_store_ids", return_value=[1, 2])
+    def test_store_transfer_requires_permission_on_both_stores(self, _: object) -> None:
+        editor = user("sub_leader")
+        _require_write(editor, "mf-sections", {"store_id": 2}, {"store_id": 1})
+        with self.assertRaises(HTTPException) as context:
+            _require_write(editor, "mf-sections", {"store_id": 2}, {"store_id": 3})
+        self.assertEqual(context.exception.status_code, 403)
+
+    @patch("app.routers.collaborative._allowed_store_ids", return_value=[1])
+    def test_unassigned_section_can_be_assigned_to_an_allowed_store(self, _: object) -> None:
+        _require_write(user("sub_leader"), "mf-sections", {"store_id": 1}, {"store_id": None})
+
     @patch("app.routers.collaborative._require_store_edit")
     def test_sub_leader_cannot_confirm_inventory(self, _: object) -> None:
         with self.assertRaises(HTTPException) as context:

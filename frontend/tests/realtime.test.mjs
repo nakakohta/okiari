@@ -78,18 +78,23 @@ async function clients(service) {
       const channel = {
         on(_type, _filter, handler) { this.handler = handler; return this },
         subscribe(handler) { this.status = handler; handler('SUBSCRIBED'); return this },
-        async send(message) { channels.filter(peer => peer !== this).forEach(peer => peer.handler({ payload: message.payload })); return 'ok' },
       }
       channels.push(channel)
       return channel
     },
     removeChannel: async () => {},
   }
+  const boardService = {
+    ...service,
+    async preview(_board, payload) {
+      channels.forEach(peer => peer.handler({ payload: { ...payload, type: 'field_changed' } }))
+    },
+  }
   async function create() {
     const mounted = []
     const vue = { provide() {}, inject() {}, shallowRef: value => ({ value }), nextTick: async () => {}, onMounted: fn => mounted.push(fn), onUnmounted() {} }
     const { provideLiveBoard } = load('src/composables/useLiveBoard.ts', {
-      vue, axios: { isAxiosError: () => false }, '@/lib/services': { boardService: service }, '@/lib/supabase': { supabase },
+      vue, axios: { isAxiosError: () => false }, '@/lib/services': { boardService }, '@/lib/supabase': { supabase },
     }, globals)
     const context = provideLiveBoard('drink-refill', () => {})
     await Promise.all(mounted.map(fn => fn()))

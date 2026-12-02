@@ -86,6 +86,31 @@ const IMMUTABLE_FIELDS: Record<string, Set<string>> = {
   'm-rows': new Set(),
 }
 
+const BOARD_STORE_FIELDS: Record<string, string> = { 'mf-sections': 'store_id', 'm-rows': 'store_id', 'md-rows': 'booth' }
+const LIVE_FIELDS: Record<string, string[]> = {
+  'd-rows': ['item_name', 'max_quantity', 'requested_quantity', 'note'],
+  'md-rows': ['custom_booth'],
+  'md-columns': ['title'],
+  'md-cells': ['value'],
+  'mf-rows': ['icon', 'item_name', 'subtext', 'note'],
+  'mf-containers': ['name', 'quantity'],
+  'm-rows': ['expected_quantity', 'actual_quantity', 'note'],
+}
+const NUMERIC_LIVE_FIELDS = new Set(['max_quantity', 'requested_quantity', 'quantity', 'expected_quantity', 'actual_quantity'])
+const DRINK_LOCK_COLUMNS: Record<string, string> = {
+  item_name: 'name', max_quantity: 'max_quantity', requested_quantity: 'requested_quantity', note: 'note', status: 'status',
+}
+const REPORT_FIELDS = {
+  meal_reports: { create: ['report_date', 'quantity', 'note'], update: ['quantity', 'note'] },
+  restock_reports: { create: ['quantity', 'note'], update: ['quantity', 'status', 'note'] },
+  inventory_checks: {
+    create: ['check_date', 'expected_quantity', 'actual_quantity', 'is_confirmed', 'note'],
+    update: ['expected_quantity', 'actual_quantity', 'is_confirmed', 'note'],
+  },
+}
+type ReportTable = keyof typeof REPORT_FIELDS
+const RESTOCK_STATUSES = ['requested', 'working', 'completed', 'cancelled']
+
 const STORE_SELECT = 'id,name,store_type,is_active,drink_refill_visible,drink_refill_sort_order,created_at,updated_at'
 const PRODUCT_SELECT = 'id,name,category,unit,is_active,created_at,updated_at'
 const REPORT_STORE_SELECT = 'id,name,store_type,is_active,created_at,updated_at'
@@ -287,15 +312,15 @@ function validateValues(resource: string, values: JsonRecord, create: boolean) {
 
 async function resourceStore(context: AuthContext, resource: string, values: JsonRecord, existing: JsonRecord = {}) {
   const source = { ...existing, ...values }
-  if (['d-rows', 'mf-sections', 'm-rows'].includes(resource)) return Number(source.store_id)
+  if (['d-rows', 'mf-sections', 'm-rows'].includes(resource)) return source.store_id == null ? null : Number(source.store_id)
   if (resource === 'mf-rows') {
     const section = await getRow(context, 'mftable_sections', Number(source.section_id))
-    return Number(section.store_id)
+    return section.store_id == null ? null : Number(section.store_id)
   }
   if (resource === 'mf-containers') {
     const row = await getRow(context, 'mftable_rows', Number(source.row_id))
     const section = await getRow(context, 'mftable_sections', Number(row.section_id))
-    return Number(section.store_id)
+    return section.store_id == null ? null : Number(section.store_id)
   }
   if (resource === 'md-rows' || resource === 'md-cells') {
     const row = resource === 'md-cells'
@@ -310,15 +335,118 @@ async function resourceStore(context: AuthContext, resource: string, values: Jso
   return null
 }
 
+async function previewBoardField(context: AuthContext, key: string, request: Request, env: ApiEnv) {
+  requireRoles(context, 'admin', 'leader', 'sub_leader')
+  const payload = await body(request)
+  const { resource, field, value, clientId } = payload
+  if (typeof resource !== 'string' || typeof field !== 'string'
+    || !Object.hasOwn(LIVE_FIELDS, resource) || !LIVE_FIELDS[resource].includes(field)) {
+    throw new ApiError(400, 'This field does not support live editing')
+  }
+  const table = resolveResource(key, resource)
+  const { recordId } = payload
+  const clientSeq = requiredInteger(payload.clientSeq, 'clientSeq')
+  const revision = requiredInteger(payload.revision, 'revision')
+  if (typeof recordId !== 'number' || !Number.isSafeInteger(recordId) || recordId < 0
+    || clientSeq > 2_147_483_647 || revision > (Date.now() + 300_000) * 1_000
+    || typeof clientId !== 'string' || clientId.length < 1 || clientId.length > 100) {
+    throw new ApiError(400, 'Invalid live preview')
+  }
+  let checkedValue = value
+  if (NUMERIC_LIVE_FIELDS.has(field)) {
+    if (value !== null && typeof value !== 'number' && (typeof value !== 'string' || !/^(?:\+?\d+)?$/.test(value.trim()))) {
+      throw new ApiError(400, 'Live field must be an integer')
+    }
+    checkedValue = Number(value)
+  } else if (typeof value !== 'string' || value.length > 10_000) {
+    throw new ApiError(400, 'Invalid live text')
+  }
+  const board = await getBoard(context, key)
+  let relations: JsonRecord | undefined
+  if (resource === 'md-cells' && !recordId) {
+    const coordinates = asRecord(payload.relations)
+    const rowId = requiredInteger(coordinates.row_id, 'row_id')
+    const columnId = requiredInteger(coordinates.column_id, 'column_id')
+    const [row, column] = await Promise.all([
+      getRow(context, 'mdtable_rows', rowId), getRow(context, 'mdtable_columns', columnId),
+    ])
+    if ([row, column].some((item) => item.board_id !== board.id || item.deleted_at) || row.floor_group !== column.floor_group) {
+      throw new ApiError(404, 'Row or column not found')
+    }
+    relations = { row_id: rowId, column_id: columnId }
+    const values = validateValues(resource, { ...relations, [field]: checkedValue }, true)
+    await requireBoardWrite(context, resource, values)
+  } else {
+    if (!recordId) throw new ApiError(400, 'A row identifier is required')
+    const existing = await getRow(context, table, recordId)
+    if (existing.board_id !== board.id || existing.deleted_at) throw new ApiError(404, 'Row not found')
+    const values = validateValues(resource, { [field]: checkedValue }, false)
+    await requireBoardWrite(context, resource, values, existing)
+    if (resource === 'md-cells') relations = { row_id: existing.row_id, column_id: existing.column_id }
+  }
+  const secret = serviceKey(env)
+  const response = await fetch(
+    `${env.SUPABASE_URL!.replace(/\/$/, '')}/realtime/v1/api/broadcast`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: secret,
+        'Content-Type': 'application/json',
+        ...(secret.startsWith('eyJ') ? { Authorization: `Bearer ${secret}` } : {}),
+      },
+      body: JSON.stringify({
+        messages: [{
+          topic: `board:${key}:preview`,
+          event: 'field_changed',
+          private: true,
+          payload: { type: 'field_changed', resource, recordId, field, value, revision, clientId, clientSeq, relations },
+        }],
+      }),
+      signal: AbortSignal.timeout(5_000),
+    },
+  )
+  if (!response.ok) throw new ApiError(502, 'Live preview could not be sent')
+  return null
+}
+
 async function requireBoardWrite(context: AuthContext, resource: string, values: JsonRecord, existing: JsonRecord = {}) {
   requireRoles(context, 'admin', 'leader', 'sub_leader')
   if (resource === 'md-columns' && context.roleCode === 'sub_leader') throw new ApiError(403, 'Forbidden')
-  requireStoreAccess(context, await resourceStore(context, resource, values, existing), true, true)
+  const storeId = await resourceStore(context, resource, values, existing)
+  const storeField = BOARD_STORE_FIELDS[resource]
+  if (storeField && storeField in values && storeField in existing && values[storeField] !== existing[storeField]) {
+    const originalStoreId = await resourceStore(context, resource, {}, existing)
+    if (originalStoreId !== null && originalStoreId !== storeId) requireStoreAccess(context, originalStoreId, true, true)
+  }
+  requireStoreAccess(context, storeId, true, true)
+  if (context.roleCode === 'sub_leader' && existing.id !== undefined) {
+    await requireUnlockedBoardFields(context, resource, values, existing)
+  }
   if (context.roleCode === 'sub_leader' && resource === 'm-rows' && existing.is_confirmed) {
     throw new ApiError(403, 'Confirmed inventory rows cannot be edited')
   }
   if (resource === 'm-rows' && 'is_confirmed' in values && values.is_confirmed !== existing.is_confirmed) {
     requireRoles(context, 'admin', 'leader')
+  }
+}
+
+async function requireUnlockedBoardFields(context: AuthContext, resource: string, values: JsonRecord, existing: JsonRecord) {
+  if (resource === 'd-rows') {
+    const columns = Object.keys(values).filter((field) => Object.hasOwn(DRINK_LOCK_COLUMNS, field))
+      .map((field) => DRINK_LOCK_COLUMNS[field])
+    if (!columns.length) return
+    const { data, error } = await context.client.from('dtable_locks').select('column_key')
+      .eq('board_id', existing.board_id).eq('store_id', existing.store_id).eq('scope', existing.scope)
+      .eq('is_locked', true).in('column_key', columns).limit(1)
+    if (error) throw new ApiError(502, 'Column lock could not be checked')
+    if (data?.length) throw new ApiError(403, 'The edited column is locked')
+  }
+  if (resource === 'md-rows' && ('booth' in values || 'custom_booth' in values)) {
+    const { data, error } = await context.client.from('mdtable_locks').select('id')
+      .eq('board_id', existing.board_id).eq('floor_group', existing.floor_group)
+      .eq('column_key', 'booth').eq('is_locked', true).limit(1)
+    if (error) throw new ApiError(502, 'Column lock could not be checked')
+    if (data?.length) throw new ApiError(403, 'The booth column is locked')
   }
 }
 
@@ -372,12 +500,16 @@ async function updateBoardResource(context: AuthContext, key: string, resource: 
   const payload = await body(request)
   const values = validateValues(resource, asRecord(payload.values), false)
   await requireBoardWrite(context, resource, values, existing)
-  const result = await context.client
+  let query = context.client
     .from(table)
     .update({ ...values, updated_by: context.userId, updated_at: now() })
     .eq('id', id)
-    .select('*')
-    .single()
+  const storeField = BOARD_STORE_FIELDS[resource]
+  if (storeField && context.roleCode === 'sub_leader') {
+    const original = existing[storeField]
+    query = original === null ? query.is(storeField, null) : query.eq(storeField, original)
+  }
+  const result = await query.select('*').single()
   const updated = ensureResult(result.data as JsonRecord | null, result.error, 'Row could not be updated')
   if (resource === 'm-rows') await replaceInventory(context, updated)
   return updated
@@ -502,9 +634,18 @@ async function requireActiveRecord(context: AuthContext, table: 'stores' | 'prod
   if (result.error || !result.data) throw new ApiError(404, `Active ${table === 'stores' ? 'store' : 'product'} not found`)
 }
 
-async function createReport(context: AuthContext, table: string, select: string, request: Request, category: string) {
-  requireRoles(context, 'admin', 'leader', 'sub_leader')
+async function reportBody(request: Request, allowed: string[]) {
   const payload = await body(request)
+  if (Object.keys(payload).some((field) => !allowed.includes(field))) {
+    throw new ApiError(400, 'Unsupported report fields')
+  }
+  if (!Object.keys(payload).length) throw new ApiError(400, 'No update fields were supplied')
+  return payload
+}
+
+async function createReport(context: AuthContext, table: ReportTable, select: string, request: Request, category: string) {
+  requireRoles(context, 'admin', 'leader', 'sub_leader')
+  const payload = await reportBody(request, ['store_id', 'product_id', ...REPORT_FIELDS[table].create])
   const storeId = Number(payload.store_id)
   const productId = Number(payload.product_id)
   requireStoreAccess(context, storeId, true)
@@ -513,21 +654,22 @@ async function createReport(context: AuthContext, table: string, select: string,
     requireActiveRecord(context, 'products', productId, category),
   ])
   const actorField = table === 'meal_reports' ? 'reported_by' : table === 'restock_reports' ? 'requested_by' : 'checked_by'
-  const insert = { ...payload, [actorField]: context.userId }
+  const insert = { ...payload, store_id: storeId, product_id: productId, [actorField]: context.userId }
   const result = await context.client.from(table).insert(insert).select(select).single()
   return ensureResult(result.data as JsonRecord | null, result.error, 'Report could not be created')
 }
 
-async function updateReport(context: AuthContext, table: string, select: string, id: number, request: Request, statusOnly = false) {
+async function updateReport(context: AuthContext, table: ReportTable, select: string, id: number, request: Request, statusOnly = false) {
   requireRoles(context, 'admin', 'leader', 'sub_leader')
+  const payload = await reportBody(request, statusOnly ? ['status'] : REPORT_FIELDS[table].update)
   const existing = await getRow(context, table, id)
   requireStoreAccess(context, Number(existing.store_id), true)
-  const payload = await body(request)
   const updates: JsonRecord = { ...payload, updated_at: now() }
   if (table === 'meal_reports') updates.reported_by = context.userId
   if (table === 'inventory_checks') updates.checked_by = context.userId
-  if (table === 'restock_reports') {
-    const status = String(statusOnly ? payload.status : payload.status || existing.status)
+  if (table === 'restock_reports' && 'status' in payload) {
+    const status = payload.status
+    if (typeof status !== 'string' || !RESTOCK_STATUSES.includes(status)) throw new ApiError(400, 'Invalid restock status')
     if (status === 'completed') {
       updates.completed_at = now()
       updates.completed_by = context.userId
@@ -536,7 +678,8 @@ async function updateReport(context: AuthContext, table: string, select: string,
       updates.completed_by = null
     }
   }
-  const result = await context.client.from(table).update(updates).eq('id', id).select(select).single()
+  const result = await context.client.from(table).update(updates).eq('id', id)
+    .eq('store_id', existing.store_id).select(select).single()
   const updated = ensureResult(result.data as JsonRecord | null, result.error, 'Report could not be updated')
   if (table === 'inventory_checks' && updated.is_confirmed) await replaceInventory(context, updated)
   return updated
@@ -544,7 +687,7 @@ async function updateReport(context: AuthContext, table: string, select: string,
 
 async function upsertMealReport(context: AuthContext, request: Request) {
   requireRoles(context, 'admin', 'leader', 'sub_leader')
-  const payload = await body(request)
+  const payload = await reportBody(request, ['store_id', 'product_id', ...REPORT_FIELDS.meal_reports.create])
   const storeId = Number(payload.store_id)
   const productId = Number(payload.product_id)
   requireStoreAccess(context, storeId, true)
@@ -553,7 +696,7 @@ async function upsertMealReport(context: AuthContext, request: Request) {
     requireActiveRecord(context, 'products', productId, 'meal'),
   ])
   const result = await context.client.from('meal_reports')
-    .upsert({ ...payload, reported_by: context.userId, updated_at: now() }, { onConflict: 'report_date,store_id,product_id' })
+    .upsert({ ...payload, store_id: storeId, product_id: productId, reported_by: context.userId, updated_at: now() }, { onConflict: 'report_date,store_id,product_id' })
     .select(MEAL_SELECT).single()
   return ensureResult(result.data as JsonRecord | null, result.error, 'Meal report could not be saved')
 }
@@ -785,7 +928,7 @@ async function deleteRole(context: AuthContext, roleId: number) {
   return { ok: true }
 }
 
-async function route(context: AuthContext, request: Request, url: URL): Promise<unknown> {
+async function route(context: AuthContext, request: Request, url: URL, env: ApiEnv): Promise<unknown> {
   const { pathname } = url
   if ((pathname === '/auth/me' || pathname === '/me') && request.method === 'GET') {
     return { user: context.profile, role: context.role, store_assignments: context.assignments }
@@ -834,6 +977,8 @@ async function route(context: AuthContext, request: Request, url: URL): Promise<
 
   const clearMatch = pathname.match(/^\/boards\/([^/]+)\/actions\/clear$/)
   if (clearMatch && request.method === 'POST') return clearBoard(context, clearMatch[1], request)
+  const previewMatch = pathname.match(/^\/boards\/([^/]+)\/live\/preview$/)
+  if (previewMatch && request.method === 'POST') return previewBoardField(context, previewMatch[1], request, env)
   const lockMatch = pathname.match(/^\/boards\/([^/]+)\/lock$/)
   if (lockMatch && request.method === 'PUT') return updateBoardLock(context, lockMatch[1], request)
   const orderMatch = pathname.match(/^\/boards\/([^/]+)\/([^/]+)\/order$/)
@@ -852,7 +997,7 @@ async function route(context: AuthContext, request: Request, url: URL): Promise<
 export async function handleApiRequest(request: Request, env: ApiEnv) {
   try {
     const context = await requireAuth(request, env)
-    const result = await route(context, request, new URL(request.url))
+    const result = await route(context, request, new URL(request.url), env)
     return Response.json(result)
   } catch (error) {
     if (error instanceof ApiError) return Response.json({ detail: error.message }, { status: error.status })
