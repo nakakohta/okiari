@@ -12,6 +12,7 @@ from app.routers.collaborative import (
     _validate_values,
     clear_board,
     delete_resource,
+    read_board,
     update_lock,
 )
 
@@ -59,6 +60,25 @@ class CollaborativeValidationTests(unittest.TestCase):
 
 
 class CollaborativePermissionTests(unittest.TestCase):
+    @patch("app.routers.collaborative._active_rows", return_value=[])
+    @patch("app.routers.collaborative._board", return_value={"id": 5})
+    @patch("app.routers.collaborative._allowed_store_ids", return_value=[2])
+    def test_drink_board_filters_rows_and_locks_by_view_assignments(self, allowed, _, rows) -> None:
+        viewer = user("viewer")
+        read_board("drink-refill", viewer)
+        allowed.assert_called_once_with(viewer, edit=False)
+        self.assertEqual([call.args for call in rows.call_args_list], [
+            ("dtable_rows", 5, [2]), ("dtable_locks", 5, [2]),
+        ])
+
+    @patch("app.routers.collaborative._allowed_store_ids", return_value=[])
+    def test_drink_board_write_requires_view_as_well_as_edit(self, allowed) -> None:
+        editor = user("sub_leader")
+        with self.assertRaises(HTTPException) as error:
+            _require_write(editor, "d-rows", {"note": "edit"}, {"store_id": 2})
+        self.assertEqual(error.exception.status_code, 403)
+        allowed.assert_called_once_with(editor, require_view=True)
+
     def test_viewer_cannot_write(self) -> None:
         with self.assertRaises(HTTPException) as context:
             _require_write(user("viewer"), "m-rows", {"actual_quantity": 1})

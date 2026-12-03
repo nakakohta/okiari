@@ -18,7 +18,7 @@ function call(path: string, method: string, payload: Record<string, unknown>) {
 }
 
 async function withDatabase(
-  options: { locked?: boolean; role?: string },
+  options: { locked?: boolean; role?: string; canView?: boolean },
   check: (writes: Request[]) => Promise<void>,
 ) {
   const originalFetch = globalThis.fetch
@@ -33,7 +33,7 @@ async function withDatabase(
     }
     const records: Record<string, object> = {
       app_users: { id: actor, is_active: true, role: { code: options.role ?? 'sub_leader' } },
-      user_store_assignments: { store_id: 1, can_edit: true, can_view: true },
+      user_store_assignments: { store_id: 1, can_edit: true, can_view: options.canView ?? true },
       shared_boards: { id: 5 },
       meal_reports: { id: 10, store_id: 1 },
       dtable_rows: { id: 10, board_id: 5, store_id: 1, scope: 'drink' },
@@ -46,6 +46,10 @@ async function withDatabase(
     const table = url.pathname.replace('/rest/v1/', '')
     assert.ok(Object.hasOwn(records, table), `Unexpected request: ${request.url}`)
     if (request.method === 'GET') {
+      if (table === 'dtable_rows' && url.searchParams.has('board_id') && !url.searchParams.has('id')) {
+        const rows = [records[table], { ...records[table], id: 11, store_id: 2 }]
+        return Response.json(url.searchParams.get('store_id') === 'in.(1)' ? rows.slice(0, 1) : rows)
+      }
       if (table === 'dtable_locks' && !options.locked) return Response.json([])
       const accept = request.headers.get('accept') || ''
       return Response.json(accept.includes('vnd.pgrst.object') ? records[table] : [records[table]])
@@ -83,9 +87,24 @@ Deno.test('board updates enforce original store permissions and column locks', a
     assert.equal((await call('/boards/drink-refill/d-rows/10', 'PATCH', { values: { item_name: 'Tea' } })).status, 403)
     assert.equal(writes.length, 0)
   })
+  await withDatabase({ canView: false }, async (writes) => {
+    assert.equal((await call('/boards/drink-refill/d-rows/10', 'PATCH', { values: { item_name: 'Tea' } })).status, 403)
+    assert.equal(writes.length, 0)
+  })
   await withDatabase({}, async (writes) => {
     assert.equal((await call('/boards/drink-refill/d-rows/10', 'PATCH', { values: { item_name: 'Tea' } })).status, 200)
     assert.equal(writes.length, 1)
+  })
+})
+
+Deno.test('drink board selects only the assigned stores for a viewer', async () => {
+  await withDatabase({ role: 'viewer' }, async () => {
+    const response = await handleApiRequest(new Request(baseUrl + '/boards/drink-refill', {
+      headers: { Authorization: 'Bearer test-token' },
+    }), env)
+    assert.equal(response.status, 200)
+    const data = await response.json()
+    assert.deepEqual(data.dtable_rows.map((row: { store_id: number }) => row.store_id), [1])
   })
 })
 

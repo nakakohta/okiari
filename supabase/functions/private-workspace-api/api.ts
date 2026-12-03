@@ -267,8 +267,10 @@ async function getRow(context: AuthContext, table: string, id: number) {
   return ensureResult(result.data as JsonRecord | null, result.error, 'Row could not be loaded')
 }
 
-async function activeRows(context: AuthContext, table: string, boardId: number) {
+async function activeRows(context: AuthContext, table: string, boardId: number, storeIds?: number[]) {
+  if (storeIds?.length === 0) return []
   let query = context.client.from(table).select('*').eq('board_id', boardId)
+  if (storeIds) query = query.in('store_id', storeIds)
   if (table !== 'mdtable_cells' && !['dtable_locks', 'mdtable_locks'].includes(table)) {
     query = query.is('deleted_at', null)
   }
@@ -362,6 +364,7 @@ async function previewBoardField(context: AuthContext, key: string, request: Req
     throw new ApiError(400, 'Invalid live text')
   }
   const board = await getBoard(context, key)
+  let topic = `board:${key}:preview`
   let relations: JsonRecord | undefined
   if (resource === 'md-cells' && !recordId) {
     const coordinates = asRecord(payload.relations)
@@ -383,6 +386,7 @@ async function previewBoardField(context: AuthContext, key: string, request: Req
     const values = validateValues(resource, { [field]: checkedValue }, false)
     await requireBoardWrite(context, resource, values, existing)
     if (resource === 'md-cells') relations = { row_id: existing.row_id, column_id: existing.column_id }
+    if (resource === 'd-rows') topic = `board:${key}:store:${existing.store_id}:preview`
   }
   const secret = serviceKey(env)
   const response = await fetch(
@@ -396,7 +400,7 @@ async function previewBoardField(context: AuthContext, key: string, request: Req
       },
       body: JSON.stringify({
         messages: [{
-          topic: `board:${key}:preview`,
+          topic,
           event: 'field_changed',
           private: true,
           payload: { type: 'field_changed', resource, recordId, field, value, revision, clientId, clientSeq, relations },
@@ -419,6 +423,7 @@ async function requireBoardWrite(context: AuthContext, resource: string, values:
     if (originalStoreId !== null && originalStoreId !== storeId) requireStoreAccess(context, originalStoreId, true, true)
   }
   requireStoreAccess(context, storeId, true, true)
+  if (resource === 'd-rows') requireStoreAccess(context, storeId, false, true)
   if (context.roleCode === 'sub_leader' && existing.id !== undefined) {
     await requireUnlockedBoardFields(context, resource, values, existing)
   }
@@ -470,8 +475,11 @@ async function replaceInventory(context: AuthContext, row: JsonRecord) {
 
 async function readBoard(context: AuthContext, key: string) {
   const board = await getBoard(context, key)
+  const storeIds = key === 'drink-refill' && context.roleCode !== 'admin' && context.roleCode !== 'leader'
+    ? context.assignments.filter((assignment) => assignment.can_view).map((assignment) => assignment.store_id)
+    : undefined
   const entries = await Promise.all(
-    BOARD_TABLES[key].map(async (table) => [table, await activeRows(context, table, Number(board.id))] as const),
+    BOARD_TABLES[key].map(async (table) => [table, await activeRows(context, table, Number(board.id), storeIds)] as const),
   )
   return { board, ...Object.fromEntries(entries) }
 }

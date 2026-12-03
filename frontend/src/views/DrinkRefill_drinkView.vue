@@ -39,10 +39,11 @@ async function load(silent = false) {
 }
 function rows(storeId: number, scope: 'drink' | 'consumable') { return data.value?.dtable_rows.filter((row) => row.store_id === storeId && row.scope === scope) ?? [] }
 function locks(storeId: number, scope: 'drink' | 'consumable') { return data.value?.dtable_locks.filter((lock) => lock.store_id === storeId && lock.scope === scope) ?? [] }
-const live = provideLiveBoard('drink-refill', () => load(true))
+const viewStores = () => activeStores.value.map((store) => store.id)
+const live = provideLiveBoard('drink-refill', () => load(true), viewStores)
 const { realtimeState } = useRealtimeBoard('drink-refill', () => load(true), (change) => (
   data.value ? mergeBoardChange(data.value as DrinkBoardData & Record<string, unknown>, change, live.reconcile) : false
-))
+), viewStores)
 onMounted(load)
 </script>
 

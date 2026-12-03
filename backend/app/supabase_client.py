@@ -44,7 +44,7 @@ supabase = ThreadLocalSupabaseClient(supabase_url, service_role_key)
 _realtime_http = httpx.Client(timeout=5.0)
 
 
-def broadcast_live_field(board_key: str, payload: dict[str, Any]) -> None:
+def broadcast_live_field(topic: str, payload: dict[str, Any]) -> None:
     headers = {"apikey": service_role_key}
     if service_role_key.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {service_role_key}"
@@ -52,7 +52,7 @@ def broadcast_live_field(board_key: str, payload: dict[str, Any]) -> None:
         f"{supabase_url.rstrip('/')}/realtime/v1/api/broadcast",
         headers=headers,
         json={"messages": [{
-            "topic": f"board:{board_key}:preview",
+            "topic": topic,
             "event": "field_changed",
             "private": True,
             "payload": payload,

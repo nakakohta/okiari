@@ -123,8 +123,12 @@ def _row(table: str, row_id: int) -> dict:
     return data
 
 
-def _active_rows(table: str, board_id: int) -> list[dict]:
+def _active_rows(table: str, board_id: int, store_ids: list[int] | None = None) -> list[dict]:
+    if store_ids == []:
+        return []
     query = supabase.table(table).select("*").eq("board_id", board_id)
+    if store_ids is not None:
+        query = query.in_("store_id", store_ids)
     if table != "mdtable_cells" and table not in {"dtable_locks", "mdtable_locks"}:
         query = query.is_("deleted_at", "null")
     if table not in {"mdtable_cells", "dtable_locks", "mdtable_locks"}:
@@ -133,23 +137,29 @@ def _active_rows(table: str, board_id: int) -> list[dict]:
     return getattr(response, "data", None) or []
 
 
-def _allowed_store_ids(current_user: AuthenticatedUser) -> list[int] | None:
+def _allowed_store_ids(
+    current_user: AuthenticatedUser, *, edit: bool = True, require_view: bool = False,
+) -> list[int] | None:
     if current_user.role_code in {"admin", "leader"}:
         return None
-    response = (
+    query = (
         supabase.table("user_store_assignments")
         .select("store_id")
         .eq("user_id", current_user.auth_user_id)
-        .eq("can_edit", True)
-        .execute()
+        .eq("can_edit" if edit else "can_view", True)
     )
+    if edit and require_view:
+        query = query.eq("can_view", True)
+    response = query.execute()
     return [int(item["store_id"]) for item in (getattr(response, "data", None) or [])]
 
 
-def _require_store_edit(current_user: AuthenticatedUser, store_id: int | None) -> None:
+def _require_store_edit(
+    current_user: AuthenticatedUser, store_id: int | None, *, require_view: bool = False,
+) -> None:
     if current_user.role_code in {"admin", "leader"}:
         return
-    allowed = _allowed_store_ids(current_user)
+    allowed = _allowed_store_ids(current_user, require_view=require_view)
     if store_id is None or allowed is None or store_id not in allowed:
         raise forbidden("Assigned store edit permission is required")
 
@@ -214,7 +224,7 @@ def _require_write(current_user: AuthenticatedUser, resource: str, values: dict,
         original_store_id = _resource_store(resource, {}, existing)
         if original_store_id is not None and original_store_id != store_id:
             _require_store_edit(current_user, original_store_id)
-    _require_store_edit(current_user, store_id)
+    _require_store_edit(current_user, store_id, require_view=resource == "d-rows")
     if current_user.role_code == "sub_leader" and existing:
         if resource == "d-rows":
             field_to_column = {"item_name": "name", "max_quantity": "max_quantity", "requested_quantity": "requested_quantity", "note": "note", "status": "status"}
@@ -269,11 +279,12 @@ def _inventory_replace(row: dict, user_id: str) -> None:
 
 
 @router.get("/{key}")
-def read_board(key: str, _: AuthenticatedUser) -> dict:
+def read_board(key: str, current_user: AuthenticatedUser) -> dict:
     board = _board(key)
+    store_ids = _allowed_store_ids(current_user, edit=False) if key == "drink-refill" else None
     return {
         "board": board,
-        **{table: _active_rows(table, int(board["id"])) for table in BOARD_TABLES[key]},
+        **{table: _active_rows(table, int(board["id"]), store_ids) for table in BOARD_TABLES[key]},
     }
 
 

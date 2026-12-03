@@ -1,10 +1,9 @@
-import { inject, nextTick, onMounted, onUnmounted, provide, shallowRef } from 'vue'
+import { inject, nextTick, onUnmounted, provide, shallowRef } from 'vue'
 import type { ShallowRef } from 'vue'
-import type { RealtimeChannel } from '@supabase/supabase-js'
 import { isAxiosError } from 'axios'
 import { boardService, type BoardKey, type BoardResource } from '@/lib/services'
-import { supabase } from '@/lib/supabase'
 import type { BoardChange } from '@/lib/boardRealtime'
+import { useBoardChannels } from './useBoardChannels'
 
 export interface LiveFieldRelations {
   row_id?: number
@@ -83,7 +82,7 @@ async function preserveActiveSelection(key: string, before: unknown, after: unkn
   )
 }
 
-export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> | void) {
+export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> | void, viewStores?: () => number[]) {
   const clientId = crypto.randomUUID()
   const lastChange = shallowRef<LiveFieldChange | null>(null)
   const handlers = new Set<FieldHandler>()
@@ -95,7 +94,6 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   const composing = new Set<string>()
   const saving = new Set<string>()
   const cellIds = new Map<string, number>()
-  let channel: RealtimeChannel | null = null
   let clientSeq = 0
   let ready = false
   let revision = 0
@@ -127,7 +125,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
 
   function broadcast(change: LiveFieldChange) {
     const key = fieldKey(change.resource, change.recordId, change.field, change.relations)
-    if (!ready || !channel) {
+    if (!ready) {
       queued.set(key, change)
       return
     }
@@ -297,32 +295,19 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   }
 
   provide(liveBoardKey, context)
-  onMounted(async () => {
-    const { data } = await supabase.auth.getSession()
-    if (data.session?.access_token) await supabase.realtime.setAuth(data.session.access_token)
-    channel = supabase
-      .channel(`board:${board}:preview`, { config: { private: true } })
-      .on('broadcast', { event: 'field_changed' }, (message) => processChange(message.payload as LiveFieldChange))
-      .subscribe((status, error) => {
-        if (status === 'SUBSCRIBED') {
-          ready = true
-          for (const change of queued.values()) broadcast(change)
-          queued.clear()
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          ready = false
-          console.error(`Live field subscription failed for ${board}`, error)
-        } else if (status === 'CLOSED') {
-          ready = false
-        }
-      })
-  })
+  useBoardChannels(board, 'field_changed', (payload) => processChange(payload as LiveFieldChange), (state) => {
+    ready = state === 'connected'
+    if (ready) {
+      for (const change of queued.values()) broadcast(change)
+      queued.clear()
+    }
+  }, viewStores)
   onUnmounted(() => {
     ready = false
     for (const [key, edit] of pending) {
       clearTimeout(edit.timer)
       void persist(key, edit)
     }
-    if (channel) void supabase.removeChannel(channel)
     handlers.clear()
   })
   return context

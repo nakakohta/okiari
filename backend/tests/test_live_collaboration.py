@@ -108,12 +108,29 @@ class PreviewAuthorizationTests(unittest.TestCase):
             publish.assert_called_once()
             self.assertTrue(publish.call_args.args[0].endswith("/realtime/v1/api/broadcast"))
             self.assertEqual(publish.call_args.kwargs["json"], {"messages": [{
-                "topic": "board:drink-refill:preview", "event": "field_changed", "private": True,
+                "topic": "board:drink-refill:store:2:preview", "event": "field_changed", "private": True,
                 "payload": {**payload, "type": "field_changed"},
             }]})
 
 
 class RevisionOrderingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_drink_sync_and_updates_respect_store_view_permission(self) -> None:
+        collaboration = LiveCollaborationManager()
+        collaboration._load_board = AsyncMock(return_value=1)
+        connection = Connection(websocket=AsyncMock(), user=user("viewer"), view_store_ids=[1])
+        allowed = LiveValue(1, "d-rows", 10, "note", "allowed", 1, user().auth_user_id, store_id=1)
+        excluded = LiveValue(1, "d-rows", 11, "note", "outside scope", 2, user().auth_user_id, store_id=2)
+        collaboration._values = {allowed.key: allowed, excluded.key: excluded}
+
+        await collaboration.connect("drink-refill", connection)
+        connection.websocket.send_json.assert_awaited_once_with({"type": "sync", "values": [allowed.message()]})
+        connection.websocket.send_json.reset_mock()
+        await collaboration._broadcast("drink-refill", excluded.message())
+        connection.websocket.send_json.assert_not_called()
+        self.assertIsNone(await collaboration.correction("drink-refill", connection, excluded.message()))
+        await collaboration._broadcast("drink-refill", allowed.message())
+        connection.websocket.send_json.assert_awaited_once_with(allowed.message())
+
     async def test_websocket_rechecks_user_during_continuous_edits(self) -> None:
         actor = user()
         ticket = _issue_ticket(actor.auth_user_id, "drink-refill")

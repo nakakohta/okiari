@@ -61,7 +61,7 @@ test('input value comes from DOM, including uncommitted Japanese and empty numbe
   assert.equal(readInputValue({ target: { type: 'number', value: '12' } }), 12)
 })
 
-async function clients(service) {
+async function clients(service, viewStores = []) {
   const channels = []
   const timers = new Map()
   let timerId = 0, clientId = 0
@@ -74,8 +74,9 @@ async function clients(service) {
   const supabase = {
     auth: { getSession: async () => ({ data: { session: null } }) },
     realtime: { setAuth: async () => {} },
-    channel: () => {
+    channel: topic => {
       const channel = {
+        topic,
         on(_type, _filter, handler) { this.handler = handler; return this },
         subscribe(handler) { this.status = handler; handler('SUBSCRIBED'); return this },
       }
@@ -90,13 +91,17 @@ async function clients(service) {
       channels.forEach(peer => peer.handler({ payload: { ...payload, type: 'field_changed' } }))
     },
   }
-  async function create() {
+  async function create(index) {
     const mounted = []
-    const vue = { provide() {}, inject() {}, shallowRef: value => ({ value }), nextTick: async () => {}, onMounted: fn => mounted.push(fn), onUnmounted() {} }
+    const vue = {
+      provide() {}, inject() {}, shallowRef: value => ({ value }), nextTick: async () => {},
+      onMounted: fn => mounted.push(fn), onUnmounted() {},
+      watch(source, receive) { receive(source()); return () => {} },
+    }
     const { provideLiveBoard } = load('src/composables/useLiveBoard.ts', {
       vue, axios: { isAxiosError: () => false }, '@/lib/services': { boardService }, '@/lib/supabase': { supabase },
     }, globals)
-    const context = provideLiveBoard('drink-refill', () => {})
+    const context = provideLiveBoard('drink-refill', () => {}, viewStores[index])
     await Promise.all(mounted.map(fn => fn()))
     return context
   }
@@ -104,8 +109,15 @@ async function clients(service) {
     const tasks = [...timers.values()]; timers.clear(); tasks.forEach(fn => fn())
     for (let i = 0; i < 8; i++) await Promise.resolve()
   }
-  return { left: await create(), right: await create(), tick, channels }
+  return { left: await create(0), right: await create(1), tick, channels }
 }
+test('drink previews subscribe only to stores the viewer can see', async () => {
+  const { left, right, channels } = await clients({}, [() => [1], () => [2]])
+  assert.deepEqual(channels.map(channel => channel.topic), ['board:drink-refill:store:1:preview', 'board:drink-refill:store:2:preview'])
+  channels[0].handler({ payload: { type: 'field_changed', resource: 'd-rows', recordId: 1, field: 'note', value: 'store one', revision: 1 } })
+  assert.equal(left.getValue('d-rows', 1, 'note'), 'store one')
+  assert.equal(right.getValue('d-rows', 1, 'note'), undefined)
+})
 test('IME previews reflect before Enter; only committed text is saved', async () => {
   const writes = []
   const { left, right, tick } = await clients({ update: async (...args) => writes.push(args) })

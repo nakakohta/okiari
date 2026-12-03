@@ -25,6 +25,8 @@ from app.routers.collaborative import (
     POSTGRES_INTEGER_MAX,
     RESOURCE_TABLES,
     ResourcePayload,
+    _active_rows,
+    _allowed_store_ids,
     _board,
     _require_write,
     _resource,
@@ -215,13 +217,14 @@ class LiveValue:
     value: Any
     revision: int
     updated_by: str
+    store_id: int | None = None
 
     @property
     def key(self) -> tuple[int, str, int, str]:
         return (self.board_id, self.resource, self.record_id, self.field)
 
     def message(self, *, client_id: str | None = None, client_seq: int | None = None) -> dict[str, Any]:
-        return {
+        event = {
             "type": "field_changed",
             "resource": self.resource,
             "recordId": self.record_id,
@@ -232,6 +235,9 @@ class LiveValue:
             "clientId": client_id,
             "clientSeq": client_seq,
         }
+        if self.store_id is not None:
+            event["storeId"] = self.store_id
+        return event
 
 
 @dataclass(eq=False)
@@ -239,6 +245,10 @@ class Connection:
     websocket: WebSocket
     user: CurrentUser
     send_lock: asyncio.Lock = dataclass_field(default_factory=asyncio.Lock)
+    view_store_ids: list[int] | None = None
+
+    def can_view(self, store_id: int | None) -> bool:
+        return self.view_store_ids is None or store_id in self.view_store_ids
 
 
 @dataclass
@@ -260,7 +270,7 @@ class LiveCollaborationManager:
         self._canonical_tasks: dict[tuple[int, str, int, str], asyncio.Task[None]] = {}
         self._canonical_started: dict[tuple[int, str, int, str], float] = {}
         self._canonical_due: dict[tuple[int, str, int, str], float] = {}
-        self._authorization_cache: dict[tuple[Any, ...], tuple[float, int, int, dict[str, int]]] = {}
+        self._authorization_cache: dict[tuple[Any, ...], tuple[float, int, int, dict[str, int], int | None]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     async def _load_board(self, board_key: str) -> int:
@@ -277,7 +287,12 @@ class LiveCollaborationManager:
         )
         maximum = 0
         loaded: list[LiveValue] = []
-        for item in getattr(response, "data", None) or []:
+        items = getattr(response, "data", None) or []
+        store_by_record = {}
+        if board_key == "drink-refill" and items:
+            rows = await asyncio.to_thread(_active_rows, "dtable_rows", board_id)
+            store_by_record = {row["id"]: row["store_id"] for row in rows}
+        for item in items:
             live = LiveValue(
                 board_id=board_id,
                 resource=item["resource"],
@@ -286,6 +301,7 @@ class LiveCollaborationManager:
                 value=item["value"],
                 revision=int(item["revision"]),
                 updated_by=str(item["updated_by"]),
+                store_id=store_by_record.get(int(item["record_id"])),
             )
             self._values[live.key] = live
             loaded.append(live)
@@ -306,7 +322,10 @@ class LiveCollaborationManager:
             board_key,
             len(self._connections[board_key]),
         )
-        values = [item.message() for item in self._values.values() if item.board_id == board_id]
+        values = [
+            item.message() for item in self._values.values()
+            if item.board_id == board_id and connection.can_view(item.store_id)
+        ]
         await connection.websocket.send_json({"type": "sync", "values": values})
 
     def disconnect(self, board_key: str, connection: Connection) -> None:
@@ -323,6 +342,8 @@ class LiveCollaborationManager:
 
     async def _broadcast(self, board_key: str, message: dict[str, Any]) -> None:
         connections = list(self._connections.get(board_key, set()))
+        if board_key == "drink-refill" and message["type"] in {"field_changed", "field_persisted"}:
+            connections = [connection for connection in connections if connection.can_view(message.get("storeId"))]
         if not connections:
             return
 
@@ -376,6 +397,7 @@ class LiveCollaborationManager:
                         "recordId": live.record_id,
                         "field": live.field,
                         "revision": revision,
+                        **({"storeId": live.store_id} if live.store_id is not None else {}),
                     })
                 retry = 0
                 current = self._values.get(key)
@@ -426,6 +448,7 @@ class LiveCollaborationManager:
                         value=canonical,
                         revision=self._next_revision[live.board_id],
                         updated_by=live.updated_by,
+                        store_id=live.store_id,
                     )
                     self._values[key] = live
                     self._schedule_live_persist(live)
@@ -524,7 +547,7 @@ class LiveCollaborationManager:
             )
             cached = self._authorization_cache.get(cache_key)
             if cached and cached[0] > time.monotonic():
-                _, board_id, record_id, relations = cached
+                _, board_id, record_id, relations, store_id = cached
             else:
                 board, existing, record_id, _ = await asyncio.to_thread(
                     _resolve_edit,
@@ -537,6 +560,7 @@ class LiveCollaborationManager:
                     relations,
                 )
                 board_id = int(board["id"])
+                store_id = existing.get("store_id") if resource == "d-rows" else None
                 if resource == "md-cells":
                     relations = {key: int(existing[key]) for key in ("row_id", "column_id")}
                 self._authorization_cache[cache_key] = (
@@ -544,6 +568,7 @@ class LiveCollaborationManager:
                     board_id,
                     record_id,
                     relations,
+                    store_id,
                 )
             key = (board_id, resource, record_id, field)
             self._next_revision[board_id] = self._next_revision.get(board_id, 0) + 1
@@ -555,6 +580,7 @@ class LiveCollaborationManager:
                 value=message.get("value"),
                 revision=self._next_revision[board_id],
                 updated_by=connection.user.auth_user_id,
+                store_id=store_id,
             )
             self._values[key] = live
             self._schedule_live_persist(live)
@@ -564,7 +590,7 @@ class LiveCollaborationManager:
                 event["relations"] = relations
             await self._broadcast(board_key, event)
 
-    async def correction(self, board_key: str, message: dict[str, Any]) -> dict[str, Any] | None:
+    async def correction(self, board_key: str, connection: Connection, message: dict[str, Any]) -> dict[str, Any] | None:
         resource = message.get("resource")
         field = message.get("field")
         record_id = message.get("recordId")
@@ -597,11 +623,15 @@ class LiveCollaborationManager:
         key = (board_id, resource, record_id, field)
         live = self._values.get(key)
         if live:
+            if not connection.can_view(live.store_id):
+                return None
             correction = live.message()
         else:
             table = RESOURCE_TABLES[resource]
             existing = await asyncio.to_thread(_row, table, record_id)
             if int(existing["board_id"]) != board_id or existing.get("deleted_at"):
+                return None
+            if not connection.can_view(existing.get("store_id")):
                 return None
             correction = {
                 "type": "field_changed",
@@ -887,6 +917,7 @@ def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: 
         raise bad_request("Invalid live revision")
     board = _board(board_key)
     value = _canonical_value(payload.field, payload.value)
+    topic = f"board:{board_key}:preview"
     relations = None
     if payload.resource == "md-cells" and payload.recordId == 0:
         if payload.relations is None:
@@ -908,11 +939,13 @@ def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: 
         if payload.resource == "md-cells":
             relations = {key: existing[key] for key in ("row_id", "column_id")}
         _require_write(current_user, payload.resource, {payload.field: value}, existing)
+        if payload.resource == "d-rows":
+            topic = f"board:{board_key}:store:{existing['store_id']}:preview"
     message = payload.model_dump(exclude={"relations"})
     if relations is not None:
         message["relations"] = relations
     try:
-        broadcast_live_field(board_key, {**message, "type": "field_changed"})
+        broadcast_live_field(topic, {**message, "type": "field_changed"})
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Live preview could not be sent") from exc
 
@@ -930,6 +963,8 @@ async def collaboration_websocket(websocket: WebSocket, board_key: str) -> None:
         user_id = _verify_ticket(first["ticket"], board_key)
         user = await asyncio.to_thread(_current_user, user_id)
         connection = Connection(websocket=websocket, user=user)
+        if board_key == "drink-refill":
+            connection.view_store_ids = await asyncio.to_thread(_allowed_store_ids, user, edit=False)
         await manager.connect(board_key, connection)
 
         receive_task = asyncio.create_task(websocket.receive_json())
@@ -939,6 +974,8 @@ async def collaboration_websocket(websocket: WebSocket, board_key: str) -> None:
             done, _ = await asyncio.wait({receive_task}, timeout=max(0, next_auth_check - loop.time()))
             if loop.time() >= next_auth_check:
                 connection.user = await asyncio.to_thread(_current_user, user_id)
+                if board_key == "drink-refill":
+                    connection.view_store_ids = await asyncio.to_thread(_allowed_store_ids, connection.user, edit=False)
                 manager.invalidate_authorization(user_id)
                 next_auth_check = loop.time() + AUTH_RECHECK_SECONDS
             if not done:
@@ -951,7 +988,7 @@ async def collaboration_websocket(websocket: WebSocket, board_key: str) -> None:
                 await manager.edit(board_key, connection, message)
             except HTTPException as exc:
                 try:
-                    current = await manager.correction(board_key, message)
+                    current = await manager.correction(board_key, connection, message)
                 except Exception:
                     logger.exception("Failed to prepare live-field correction board=%s", board_key)
                     current = None

@@ -12,7 +12,8 @@ Docker Compose では `.env.example` をルートの `.env` にコピーして�
 | `VITE_SUPABASE_PUBLISHABLE_KEY` | ブラウザ公開用の publishable key |
 | `SUPABASE_URL` | FastAPI から接続する Supabase プロジェクト URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | FastAPI 専用の秘密鍵。ブラウザには公開しない |
-| `VITE_API_BASE_URL` | 開発時に API が別のホストにある場合の URL。省略時は同じホストの 18000 番ポートを使用 |
+| `VITE_API_BASE_URL` | 開発時に API が別のホストにある場合の URL。省略時は同じホストの 18000 番ポートを使用。本番用 Compose は同一オリジンの `/api` を使用 |
+| `POSTGRES_PASSWORD` | 開発用 Compose のローカル PostgreSQL を初期化するパスワード |
 | `CORS_ORIGINS` | 開発時に許可する画面の URL。カンマ区切り |
 
 Supabase には `supabase/migrations` のマイグレーションを適用してください。`.env` は Git に含めないでください。
@@ -42,7 +43,7 @@ Docker Compose で開発する場合は、ルートの `.env` を用意して次
 docker compose up --build
 ```
 
-画面は `http://localhost:5173`、API ヘルスチェックは `http://localhost:18000/health` です。Compose のフロントエンドはルート `.env` の公開用 `VITE_*` 変数だけを受け取り、バックエンドは Supabase のサーバ用変数を受け取ります。
+開発用 Compose では `POSTGRES_PASSWORD` に開発用のパスワードを設定します。画面は `http://localhost:5173`、API ヘルスチェックは `http://localhost:18000/health` です。PostgreSQL の `5432` 番ポートも同じホスト内で利用できます。LAN 内の端末で開発中の画面を試す場合は、その LAN 内でのみ使うホストの IP を `DEV_BIND_ADDRESS` に設定できます。
 
 ## レンタルサーバーへの配信
 
@@ -54,19 +55,23 @@ Docker Engine と Docker Compose 2.24.4 以降が使える Ubuntu VPS が対象�
 sudo bash deploy-rental-server.sh app.example.com
 ```
 
-既存の HTTPS リバースプロキシを使う場合は、すべてのパスを `http://127.0.0.1:8080` に転送し、`/ws/` の WebSocket アップグレードを許可します。
+既存の Caddy で HTTPS を公開している VPS では、既存の URL と TLS 設定を使い、次のコマンドで本番用アプリを起動します。
 
 ```sh
 sudo bash deploy-rental-server.sh --existing-proxy
 ```
 
-公開後は `https://公開ドメイン/health` で疎通を確認できます。更新時はソースを更新し、初回と同じコマンドを再実行します。
+起動後、VPS 内で `http://127.0.0.1:8080/api/health` を確認します。Caddy がホストネットワークを使用している構成では、サイトブロックの転送先を `reverse_proxy 127.0.0.1:8080` に統一します。`/api` を含むパスと WebSocket は本番用 Nginx が処理します。開発サーバーの `5173` と FastAPI の `18000` に分けて転送していた場合は、その転送ルールをこの1行に差し替えます。
+
+切り替え後は、証明書検証を有効にした状態で `https://公開ホスト/api/health` とログイン後の画面を確認します。旧コンテナの所属プロジェクトとポート割当を確認し、不要になった `5173`、`18000`、`5432` の公開を停止します。ローカル PostgreSQL を使用していた場合は、停止やパスワード変更の前に利用先とバックアップを確認します。既存の DB ボリュームのパスワードは、`.env` の変更だけでは切り替わりません。
+
+更新時はソースを更新し、初回と同じコマンドを再実行します。
 
 フロントエンドの Supabase URL と publishable key を変更した場合は再ビルドします。`SUPABASE_SERVICE_ROLE_KEY` はバックエンドの実行環境だけに渡されます。
 
 Nginx 以外の静的ホスティングを使う場合は `npm run build` で生成される `frontend/dist` を配信します。Vue Router の画面パスを `index.html` にフォールバックさせ、API と `/ws/` を FastAPI に転送してください。API が別のオリジンにある場合は、ビルド時に `VITE_API_BASE_URL` を FastAPI の公開 URL に設定します。
 
-共同編集のプレビューを更新する際は、新しい FastAPI とフロントエンドを、Supabase の Realtime 送信制限マイグレーションと同じリリースで反映してください。Edge Functions を公開している環境では `private-workspace-api` も更新してください。
+共同編集を更新する際は、新しい FastAPI とフロントエンドを、Supabase の Realtime 送信制限・ドリンク補充の店舗別購読マイグレーションと同じリリースで反映してください。Edge Functions を公開している環境では `private-workspace-api` も更新してください。
 
 ## 検証
 
