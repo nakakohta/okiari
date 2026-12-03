@@ -16,7 +16,12 @@ const data = ref<DrinkBoardData | null>(null)
 const loading = ref(false)
 const errorMessage = ref('')
 const activeStores = computed(() => stores.value
-  .filter((store) => store.is_active && store.drink_refill_visible && auth.canViewStore(store.id))
+  .filter((store) =>
+    store.is_active &&
+    store.drink_refill_visible &&
+    store.name !== 'フード売店' &&
+    auth.canViewStore(store.id)
+  )
   .sort((left, right) =>
     (left.drink_refill_sort_order ?? Number.MAX_SAFE_INTEGER)
     - (right.drink_refill_sort_order ?? Number.MAX_SAFE_INTEGER),
@@ -44,13 +49,15 @@ onMounted(load)
 <template>
   <div class="layout"><Sidebar /><main class="content">
     <AppHeader title="ドリンク補充" description="入力内容は自動保存され、同じ表を開いているユーザーへ反映されます。" />
-    <div class="store-menu"><div class="menu-head"><h2>売店一覧</h2><span :class="['realtime',realtimeState]">{{ realtimeState === 'connected' ? '● リアルタイム接続中' : '● 再接続中' }}</span></div><nav><a v-for="store in activeStores" :key="store.id" :href="`#store-${store.id}`">{{ store.name }}</a></nav></div>
+    <div class="store-menu"><div class="menu-head"><h2>売店一覧</h2><span :class="['realtime',realtimeState]">{{ realtimeState === 'connected' ? '● リアルタイム接続中' : '● 再接続中' }}</span></div><nav><template v-for="store in activeStores" :key="store.id"><a v-if="store.name !== 'フード売店'" :href="`#store-${store.id}`">{{ store.name }}</a></template></nav></div>
     <p v-if="errorMessage" class="error">{{ errorMessage }}</p><p v-if="loading" class="muted">読み込み中...</p>
-    <section v-for="store in activeStores" :id="`store-${store.id}`" :key="store.id" class="store-section">
-      <h2>{{ store.name }}</h2>
-      <DTable title="ドリンク補充" :store-id="store.id" scope="drink" :rows="rows(store.id,'drink')" :locks="locks(store.id,'drink')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" />
-      <DTable title="消耗品補充" :store-id="store.id" scope="consumable" :rows="rows(store.id,'consumable')" :locks="locks(store.id,'consumable')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" />
-    </section>
+    <template v-for="store in activeStores" :Key="store.id">
+      <section v-if="store.name !== 'フード売店'" :id="`store-${store.id}`" class="store-section">
+        <h2>{{ store.name }}</h2>
+        <!-- <DTable title="ドリンク補充" :store-id="store.id" scope="drink" :rows="rows(store.id,'drink')" :locks="locks(store.id,'drink')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" /> -->
+        <DTable title="消耗品補充" :store-id="store.id" scope="consumable" :rows="rows(store.id,'consumable')" :locks="locks(store.id,'consumable')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" />
+      </section>
+    </template>
   </main></div>
 </template>
 

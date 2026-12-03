@@ -177,14 +177,18 @@ const unsubscribeLive = live?.subscribe((change) => {
   <div class="mf-table" @click="openMenu = null">
     <p class="desc">品目ごとに保温ボックス・フードウォーマーの割合、または打込み数を登録できます。</p>
     <div class="table-wrap"><table>
-      <thead><tr><th class="item-col">品目</th><th>容器・フードウォーマー</th><th class="note-col">備考</th></tr></thead>
+      <thead>
+        <tr>
+          <th class="delete-col">削除</th>
+          <th>容器・フードウォーマー</th>
+          <th class="note-col">備考</th>
+        </tr>
+      </thead>
       <tbody><tr v-for="row in sortedRows" :key="row.id" draggable="true" @dragstart.stop="draggedRow = row.id" @dragover.prevent @drop.stop="drop(row.id)">
-        <td class="item-cell">
-          <div class="item-head"><span class="grip">⠿</span><input v-model="row.icon" :data-live-field="liveFieldKey('mf-rows',row.id,'icon')" class="icon" :disabled="readonly" @input="schedule('mf-rows',row.id,'icon',row.icon,$event)" @compositionstart="composing.add(`mf-rows:${row.id}:icon`);live?.beginComposition('mf-rows',row.id,'icon')" @compositionend="composing.delete(`mf-rows:${row.id}:icon`);schedule('mf-rows',row.id,'icon',row.icon,$event)" /><div class="meta">
-            <input v-model="row.item_name" :data-live-field="liveFieldKey('mf-rows',row.id,'item_name')" class="name" placeholder="品目名" :disabled="readonly" @input="schedule('mf-rows',row.id,'item_name',row.item_name,$event)" @blur="save('mf-rows',row.id,'item_name',row.item_name)" @compositionstart="composing.add(`mf-rows:${row.id}:item_name`);live?.beginComposition('mf-rows',row.id,'item_name')" @compositionend="composing.delete(`mf-rows:${row.id}:item_name`);schedule('mf-rows',row.id,'item_name',row.item_name,$event)" />
-            <input v-model="row.subtext" :data-live-field="liveFieldKey('mf-rows',row.id,'subtext')" placeholder="サブテキスト" :disabled="readonly" @input="schedule('mf-rows',row.id,'subtext',row.subtext,$event)" @blur="save('mf-rows',row.id,'subtext',row.subtext)" @compositionstart="composing.add(`mf-rows:${row.id}:subtext`);live?.beginComposition('mf-rows',row.id,'subtext')" @compositionend="composing.delete(`mf-rows:${row.id}:subtext`);schedule('mf-rows',row.id,'subtext',row.subtext,$event)" />
-          </div></div>
-          <button v-if="canDelete" class="remove" @click="remove('mf-rows',row.id,'品目')">削除</button>
+        <td class="delete-cell">
+          <button v-if="canDelete" class="remove" @click="remove('mf-rows', row.id, '品目')">
+            削除
+          </button>
         </td>
         <td><div class="containers">
           <div v-for="container in containersFor(row.id)" :key="container.id" class="card">
@@ -202,5 +206,119 @@ const unsubscribeLive = live?.subscribe((change) => {
 </template>
 
 <style scoped>
-.desc{color:#64748b}.table-wrap{overflow:auto}table{width:100%;min-width:900px;border-collapse:collapse}th,td{vertical-align:top;border:1px solid #dbe4ee;padding:12px}th{background:#f8fafc}.item-col{width:260px}.note-col{width:200px}.item-head,.type-row,.number{display:flex;align-items:center;gap:8px}.grip{color:#94a3b8;cursor:grab}.icon{width:42px}.meta{display:grid;flex:1;gap:6px}.name{font-weight:700}.containers{display:flex;gap:12px;overflow-x:auto;padding-bottom:4px}.card,.add-container-card{flex:0 0 220px;min-width:220px}.card{position:relative;padding:12px;border:1px solid #e2e8f0;border-radius:12px;background:#fff}.type{flex:1;border:0;border-radius:7px;background:#eff6ff;padding:8px;text-align:left}.menu{position:absolute;z-index:20;display:grid;width:220px;padding:7px;border:1px solid #cbd5e1;border-radius:8px;background:white;box-shadow:0 8px 20px #0002}.menu button{border:0;background:white;padding:8px;text-align:left}input,textarea{box-sizing:border-box;width:100%;border:1px solid #cbd5e1;border-radius:6px;padding:8px}textarea{min-height:130px}.battery-wrap{margin-top:10px}.battery{position:relative;height:72px;margin:0 8px 10px 0;overflow:visible;border:3px solid #334155;border-radius:8px;background:#fff}.battery-terminal{position:absolute;top:24px;right:-10px;width:8px;height:24px;border-radius:0 4px 4px 0;background:#334155}.battery-fill{position:absolute;inset:0 auto 0 0;max-width:100%;background:linear-gradient(90deg,#bbf7d0,#4ade80);transition:width .2s}.battery.warn .battery-fill{background:linear-gradient(90deg,#fef3c7,#f59e0b)}.battery.danger .battery-fill{background:linear-gradient(90deg,#fee2e2,#ef4444)}.battery-content{position:absolute;inset:0;display:grid;place-items:center;font-size:17px}.range{width:100%;accent-color:#2563eb}.remove,.x{border:0;background:#fee2e2;color:#b91c1c}.remove{margin-top:10px;padding:7px;border-radius:6px}.add-container-card{display:grid;place-items:center;border:2px dashed #93c5fd;border-radius:12px;background:#eff6ff;color:#2563eb;font-weight:800;cursor:pointer}.add-container-card span:first-child{font-size:28px}.add-row-cell{background:#fff}.add-row{width:100%;border:2px dashed #3b82f6;border-radius:9px;background:#eff6ff;color:#2563eb;padding:12px;font-weight:800}button:disabled,input:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
+.desc{
+  color:#64748b
+}
+.table-wrap{
+  overflow:auto
+}table{
+  width:100%;min-width:900px;border-collapse:collapse
+}th,td{
+  vertical-align:top;border:1px solid #dbe4ee;padding:12px
+}th{
+  background:#f8fafc
+}
+
+.delete-col {
+  width: 90px;
+  text-align: center;
+}
+
+.delete-cell {
+  width: 90px;
+  text-align: center;
+  vertical-align: middle;
+}
+.remove {
+  border: 0;
+  background: #fee2e2;
+  color: #b91c1c;
+  padding: 10px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.note-col{
+  width:200px
+}
+.item-head,.type-row,.number{
+  display:flex;align-items:center;gap:8px
+}
+.grip{
+  color:#94a3b8;cursor:grab
+}
+.icon{
+  width:42px
+}
+.meta{
+  display:grid;flex:1;gap:6px
+}
+.name{
+  font-weight:700
+}
+.containers{
+  display:flex;gap:12px;overflow-x:auto;padding-bottom:4px
+}
+.card,.add-container-card{
+  flex:0 0 220px;min-width:220px
+}
+.card{
+  position:relative;padding:12px;border:1px solid #e2e8f0;border-radius:12px;background:#fff
+}
+.type{
+  flex:1;border:0;border-radius:7px;background:#eff6ff;padding:8px;text-align:left
+}
+.menu{
+  position:absolute;z-index:20;display:grid;width:220px;padding:7px;border:1px solid #cbd5e1;border-radius:8px;background:white;box-shadow:0 8px 20px #0002
+}
+.menu button{
+  border:0;background:white;padding:8px;text-align:left
+}input,textarea{
+  box-sizing:border-box;width:100%;border:1px solid #cbd5e1;border-radius:6px;padding:8px
+}textarea{
+  min-height:130px
+}
+.battery-wrap{
+  margin-top:10px
+}
+.battery{
+  position:relative;height:72px;margin:0 8px 10px 0;overflow:visible;border:3px solid #334155;border-radius:8px;background:#fff
+}
+.battery-terminal{
+  position:absolute;top:24px;right:-10px;width:8px;height:24px;border-radius:0 4px 4px 0;background:#334155
+}
+.battery-fill{
+  position:absolute;inset:0 auto 0 0;max-width:100%;background:linear-gradient(90deg,#bbf7d0,#4ade80);transition:width .2s
+}
+.battery.warn .battery-fill{
+  background:linear-gradient(90deg,#fef3c7,#f59e0b)
+}
+.battery.danger .battery-fill{
+  background:linear-gradient(90deg,#fee2e2,#ef4444)
+}
+.battery-content{
+  position:absolute;inset:0;display:grid;place-items:center;font-size:17px
+}
+.range{
+  width:100%;accent-color:#2563eb
+}.remove,.x{
+  border:0;background:#fee2e2;color:#b91c1c
+}
+.remove{
+  margin-top:10px;padding:7px;border-radius:6px
+}
+.add-container-card{
+  display:grid;place-items:center;border:2px dashed #93c5fd;border-radius:12px;background:#eff6ff;color:#2563eb;font-weight:800;cursor:pointer
+}
+.add-container-card span:first-child{
+  font-size:28px
+}
+.add-row-cell{
+  background:#fff
+}
+.add-row{
+  width:100%;border:2px dashed #3b82f6;border-radius:9px;background:#eff6ff;color:#2563eb;padding:12px;font-weight:800
+}button:disabled,input:disabled,textarea:disabled{
+  opacity:.55;cursor:not-allowed
+}
 </style>
