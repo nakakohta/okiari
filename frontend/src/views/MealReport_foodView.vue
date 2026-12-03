@@ -19,6 +19,7 @@ const errorMessage = ref('')
 const dragged = ref<number | null>(null)
 const sections = computed(() => [...(data.value?.mftable_sections ?? [])].sort(compareBoardOrder))
 const availableStores = computed(() => stores.value.filter((store) => store.is_active && auth.canViewStore(store.id)))
+const draggableId = ref<number | null>(null)
 
 async function load(silent = false) {
   if (!silent) loading.value = true
@@ -51,9 +52,11 @@ async function removeSection(section: MFTableSection) {
   catch { data.value.mftable_sections = before; errorMessage.value = '売店を削除できませんでした。' }
 }
 async function drop(targetId: number) {
-  if (dragged.value === null || !data.value || !auth.canEditReports) return
-  const ordered = moveBoardRecord(sections.value, dragged.value, targetId)
+  const fromId = dragged.value
   dragged.value = null
+  draggableId.value = null
+  if (fromId === null || fromId === targetId || !data.value || !auth.canEditReports) return
+  const ordered = moveBoardRecord(sections.value, fromId, targetId)
   if (!ordered) return
   data.value.mftable_sections = ordered
   try { await boardService.reorder('meal-food', 'mf-sections', ordered.map((section) => section.id)); await load(true) }
@@ -71,8 +74,23 @@ onMounted(load)
     <AppHeader title="食数報告（フード）" description="品目・容器・割合は自動保存され、同じ表を開いているユーザーへ反映されます。" />
     <div class="connection"><span :class="['realtime',realtimeState]">{{ realtimeState === 'connected' ? '● リアルタイム接続中' : '● 再接続中' }}</span></div>
     <p v-if="errorMessage" class="error">{{ errorMessage }}</p><p v-if="loading" class="muted">読み込み中...</p>
-    <section v-for="section in sections" :key="section.id" class="table-section" draggable="true" @dragstart="dragged = section.id" @dragover.prevent @drop="drop(section.id)">
-      <div class="section-header"><div class="section-left"><span class="grip">⠿</span><select :value="section.store_id ?? ''" :disabled="!section.store_id || !auth.canEditStore(section.store_id)" @change="changeStore(section,$event)"><option v-for="store in availableStores" :key="store.id" :value="store.id">{{ store.name }}</option></select></div><button v-if="auth.canManage" class="delete" @click="removeSection(section)">削除</button></div>
+    <section
+      v-for="section in sections"
+      :key="section.id"
+      class="table-section"
+      :draggable="draggableId === section.id"
+      @dragstart="dragged = section.id"
+      @dragend="dragged = null; draggableId = null"
+      @dragover.prevent @drop="drop(section.id)"
+    >
+      <div class="section-header">
+        <div class="section-left">:
+          <span
+          class="grip"
+          style="cursor: grab;"
+          @mousedown="draggableId = section.id"
+          @mouseup="draggableId = null"
+          >⠿</span><select :value="section.store_id ?? ''" :disabled="!section.store_id || !auth.canEditStore(section.store_id)" @change="changeStore(section,$event)"><option v-for="store in availableStores" :key="store.id" :value="store.id">{{ store.name }}</option></select></div><button v-if="auth.canManage" class="delete" @click="removeSection(section)">削除</button></div>
       <MFTable v-if="data" :section-id="section.id" :rows="data.mftable_rows.filter(row => row.section_id === section.id)" :containers="data.mftable_containers" :readonly="!section.store_id || !auth.canEditStore(section.store_id)" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" />
     </section>
     <div class="add"><button :disabled="!auth.canEditReports" @click="addSection">＋売店を追加</button></div>
