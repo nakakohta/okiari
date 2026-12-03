@@ -16,7 +16,12 @@ const data = ref<DrinkBoardData | null>(null)
 const loading = ref(false)
 const errorMessage = ref('')
 const activeStores = computed(() => stores.value
-  .filter((store) => store.is_active && store.drink_refill_visible && auth.canViewStore(store.id))
+  .filter((store) =>
+    store.is_active &&
+    store.drink_refill_visible &&
+    store.name !== 'フード売店' &&
+    auth.canViewStore(store.id)
+  )
   .sort((left, right) =>
     (left.drink_refill_sort_order ?? Number.MAX_SAFE_INTEGER)
     - (right.drink_refill_sort_order ?? Number.MAX_SAFE_INTEGER),
