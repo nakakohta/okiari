@@ -1,3 +1,4 @@
+import { isAxiosError } from 'axios'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '@/lib/api'
@@ -25,7 +26,11 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function fetchMe() {
-    const { data } = await api.get<MeResponse>('/auth/me')
+    const requestProfile = () => api.get<MeResponse>('/auth/me', { timeout: 30_000 })
+    const { data } = await requestProfile().catch((error: unknown) => {
+      if (!isAxiosError(error) || error.response?.status !== 503) throw error
+      return requestProfile()
+    })
     user.value = data.user
     roleDetail.value = data.role
     role.value = data.role.code
