@@ -4,6 +4,7 @@ import { boardService } from '@/lib/services'
 import { compareBoardOrder, nextBoardOrder } from '@/lib/boardOrder'
 import { readInputValue } from '@/lib/liveInput'
 import { liveFieldKey, useLiveBoard } from '@/composables/useLiveBoard'
+import { useCreatedBoardRecord } from '@/composables/useRealtimeBoard'
 import {
   createAutosaveQueue,
   normalizePostgresInteger,
@@ -25,6 +26,7 @@ const localRows = ref<MTableRow[]>([])
 const autosave = createAutosaveQueue()
 const composing = new Set<string>()
 const live = useLiveBoard()
+const acceptCreated = useCreatedBoardRecord()
 
 const sortedRows = computed(() => [...localRows.value].sort(compareBoardOrder))
 watch(() => props.rows, (rows) => {
@@ -77,7 +79,10 @@ async function addRow() {
   const store = props.stores.find((item) => item.is_active && props.canEditStore(item.id))
   const product = props.products.find((item) => item.is_active)
   if (!store || !product) { emit('error', '追加に必要な売店または商品がありません。'); return }
-  try { await boardService.create('inventory', 'm-rows', { store_id: store.id, product_id: product.id, expected_quantity: 0, actual_quantity: 0, note: '', is_confirmed: false, sort_order: nextBoardOrder(localRows.value) }); emit('refresh') }
+  try {
+    const created = await boardService.create<MTableRow>('inventory', 'm-rows', { store_id: store.id, product_id: product.id, expected_quantity: 0, actual_quantity: 0, note: '', is_confirmed: false, sort_order: nextBoardOrder(localRows.value) })
+    if (!acceptCreated?.('mtable_rows', created)) emit('refresh')
+  }
   catch { emit('error', '棚卸行を追加できませんでした。') }
 }
 async function confirmRow(row: MTableRow) {

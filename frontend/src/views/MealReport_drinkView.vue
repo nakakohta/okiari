@@ -21,10 +21,11 @@ const groups = [
 ]
 
 async function load(silent = false) {
+  const version = snapshotVersion()
   if (!silent) loading.value = true
   try {
     const [board, storeData] = await Promise.all([boardService.mealDrink(), mastersService.stores()])
-    acceptSnapshot(board)
+    acceptSnapshot(board, version)
     stores.value = storeData
     errorMessage.value = ''
   } catch { errorMessage.value = '食数報告（ドリンク）を取得できませんでした。' }
@@ -36,7 +37,7 @@ function canEditBooth(name: string) {
   return Boolean(store && auth.canEditStore(store.id))
 }
 const live = provideLiveBoard('meal-drink', () => load(true))
-const { realtimeState, acceptSnapshot } = useRealtimeBoard('meal-drink', data, live.reconcile)
+const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('meal-drink', data, live.reconcile)
 onMounted(load)
 </script>
 

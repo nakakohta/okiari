@@ -41,23 +41,21 @@ class ThreadLocalSupabaseClient:
 
 supabase = ThreadLocalSupabaseClient(supabase_url, service_role_key)
 
-_realtime_http = httpx.Client(timeout=5.0)
+_realtime_http = httpx.Client(timeout=httpx.Timeout(5.0, connect=2.0))
 
 
 def broadcast_live_field(topic: str, payload: dict[str, Any]) -> None:
     headers = {"apikey": service_role_key}
     if service_role_key.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {service_role_key}"
-    response = _realtime_http.post(
-        f"{supabase_url.rstrip('/')}/realtime/v1/api/broadcast",
-        headers=headers,
-        json={"messages": [{
-            "topic": topic,
-            "event": "field_changed",
-            "private": True,
-            "payload": payload,
-        }]},
-    )
+    url = f"{supabase_url.rstrip('/')}/realtime/v1/api/broadcast"
+    message = {"topic": topic, "event": "field_changed", "private": True, "payload": payload}
+    body = {"messages": [message]}
+    try:
+        response = _realtime_http.post(url, headers=headers, json=body)
+    except (httpx.ConnectTimeout, httpx.ConnectError):
+        # A connection failure occurs before the preview reaches Realtime.
+        response = _realtime_http.post(url, headers=headers, json=body)
     response.raise_for_status()
 
 

@@ -34,7 +34,7 @@ async function withDatabase(
     const records: Record<string, object> = {
       app_users: { id: actor, is_active: true, role: { code: options.role ?? 'sub_leader' } },
       user_store_assignments: { store_id: 1, can_edit: true, can_view: options.canView ?? true },
-      shared_boards: { id: 5 },
+      shared_boards: { id: 5, revision: 10 },
       meal_reports: { id: 10, store_id: 1 },
       dtable_rows: { id: 10, board_id: 5, store_id: 1, scope: 'drink' },
       mftable_sections: { id: 10, board_id: 5, store_id: 2 },
@@ -106,6 +106,13 @@ Deno.test('drink board selects only the assigned stores for a viewer', async () 
     assert.equal(response.status, 200)
     const data = await response.json()
     assert.deepEqual(data.dtable_rows.map((row: { store_id: number }) => row.store_id), [1])
+    assert.equal(data.store_scope, '1')
+    for (const [scope, status] of [['1', 204], ['1,2', 200]] as const) {
+      const conditional = await handleApiRequest(new Request(baseUrl + `/boards/drink-refill?after_revision=10&after_scope=${scope}`, {
+        headers: { Authorization: 'Bearer test-token' },
+      }), env)
+      assert.equal(conditional.status, status)
+    }
   })
 })
 

@@ -17,13 +17,14 @@ function load(file, mocks = {}, globals = {}) {
     require: name => {
       if (name in mocks) return mocks[name]
       if (name.startsWith('./')) return load(path.join(path.dirname(file), name + '.ts'), mocks, globals)
+      if (name.startsWith('@/')) return load('src/' + name.slice(2) + '.ts', mocks, globals)
       throw new Error('Unexpected dependency: ' + name)
     },
   }, { filename: file })
   return module.exports
 }
 const order = load('src/lib/boardOrder.ts')
-const { mergeBoardChange, reconcileBoardSnapshot } = load('src/lib/boardRealtime.ts')
+const { insertCreatedBoardRecord, mergeBoardChange, reconcileBoardSnapshot } = load('src/lib/boardRealtime.ts')
 const { readInputValue } = load('src/lib/liveInput.ts')
 const ids = records => Array.from(records, record => record.id)
 
@@ -45,6 +46,18 @@ test('late updates do not resurrect deleted rows but different-row events surviv
   mergeBoardChange(state, change(2, 8))
   assert.deepEqual(ids(state.dtable_rows), [2])
 })
+test('a successful create is shown once and a late response does not restore a deleted row', () => {
+  const state = { board: { key: 'drink-refill', revision: 2 }, dtable_rows: [] }
+  const record = { id: 4, sort_order: 1 }
+  assert.equal(insertCreatedBoardRecord(state, 'dtable_rows', record), true)
+  const event = { boardKey: 'drink-refill', table: 'dtable_rows', oldRecord: null, record }
+  mergeBoardChange(state, { ...event, revision: 3, operation: 'INSERT' })
+  insertCreatedBoardRecord(state, 'dtable_rows', record)
+  assert.deepEqual(ids(state.dtable_rows), [4])
+  mergeBoardChange(state, { ...event, revision: 4, operation: 'DELETE' })
+  insertCreatedBoardRecord(state, 'dtable_rows', record)
+  assert.deepEqual(ids(state.dtable_rows), [])
+})
 test('a snapshot repairs missed deletes and edits using the last snapshot revision', async () => {
   const initial = { board: { key: 'meal-drink', revision: 1 }, mdtable_rows: [{ id: 2 }], mdtable_cells: [{ id: 3, value: 'old' }] }
   const fresh = { board: { key: 'meal-drink', revision: 4 }, mdtable_rows: [], mdtable_cells: [{ id: 3, value: 'new' }, { id: 4 }] }
@@ -53,7 +66,7 @@ test('a snapshot repairs missed deletes and edits using the last snapshot revisi
   let timerId = 0, connection, receive
   const requests = [], repairs = []
   const { useRealtimeBoard } = load('src/composables/useRealtimeBoard.ts', {
-    vue: { ref: value => ({ value }), onMounted() {}, onUnmounted() {} },
+    vue: { ref: value => ({ value }), provide() {}, onMounted() {}, onUnmounted() {} },
     '@/lib/services': { boardService: { async sync(...args) { requests.push(args); return fresh } } },
     '@/lib/boardRealtime': { mergeBoardChange, reconcileBoardSnapshot },
     './useBoardChannels': { useBoardChannels(_board, _event, onReceive, onConnection) { receive = onReceive; connection = onConnection } },
@@ -70,7 +83,7 @@ test('a snapshot repairs missed deletes and edits using the last snapshot revisi
   connection('error')
   for (const run of [...pendingTimers.values()]) run()
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(requests, [['meal-drink', 1]])
+  assert.deepEqual(requests, [['meal-drink', 1, undefined]])
   assert.equal(data.value, fresh)
   assert.deepEqual(repairs.map(change => change.operation), ['INSERT', 'DELETE', 'UPDATE'])
 })
@@ -213,6 +226,22 @@ test('slow saves are serialized and cannot roll back newer typing', async () => 
   assert.equal(writes.length, 2)
   assert.equal(writes[1].item_name, 'abc')
   assert.equal(left.getValue('d-rows', 1, 'item_name'), 'abc')
+})
+test('live number fields save valid integers when cleared, fractional, or out of range', async () => {
+  const writes = []
+  const previews = []
+  const { left, tick } = await clients({
+    update: async (_board, _resource, _id, values) => writes.push(values.max_quantity),
+    preview: async (_board, payload) => previews.push(payload.value),
+  })
+  for (const value of ['', 5.6, -8, 2_147_483_648]) {
+    left.edit('d-rows', 1, 'max_quantity', value)
+    await tick(100)
+    await tick(300)
+  }
+  assert.deepEqual(writes, [0, 5, 0, 2_147_483_647])
+  assert.deepEqual(previews, ['', 5, 0, 2_147_483_647])
+  assert.equal(left.getValue('d-rows', 1, 'max_quantity'), 2_147_483_647)
 })
 test('deleted records discard queued edits and blur flushes final input', async () => {
   const writes = []

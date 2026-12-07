@@ -166,8 +166,8 @@ export type BoardResource =
   | 'm-rows'
 
 export const boardService = {
-  async sync<T>(board: BoardKey, afterRevision?: number) {
-    const result = await api.get<T>(`/boards/${board}`, { params: { after_revision: afterRevision } })
+  async sync<T>(board: BoardKey, afterRevision?: number, afterScope?: string) {
+    const result = await api.get<T>(`/boards/${board}`, { params: { after_revision: afterRevision, after_scope: afterScope } })
     return result.status === 204 ? null : result.data
   },
   async drink() {

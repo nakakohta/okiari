@@ -75,6 +75,16 @@ class CollaborativePermissionTests(unittest.TestCase):
             ("dtable_rows", 5, [2]), ("dtable_locks", 5, [2]),
         ])
 
+    @patch("app.routers.collaborative._active_rows", return_value=[])
+    @patch("app.routers.collaborative._board", return_value={"id": 5, "revision": 10})
+    @patch("app.routers.collaborative._allowed_store_ids", return_value=[2])
+    def test_conditional_drink_read_rechecks_store_scope(self, _, __, rows) -> None:
+        self.assertEqual(read_board("drink-refill", user("viewer"), 10, "2").status_code, 204)
+        rows.assert_not_called()
+        changed = read_board("drink-refill", user("viewer"), 10, "2,3")
+        self.assertEqual(changed["store_scope"], "2")
+        rows.assert_called()
+
     @patch("app.routers.collaborative._allowed_store_ids", return_value=[])
     def test_drink_board_write_requires_view_as_well_as_edit(self, allowed) -> None:
         editor = user("sub_leader")

@@ -16,15 +16,16 @@ const products = ref<Product[]>([])
 const loading = ref(false)
 const errorMessage = ref('')
 async function load(silent = false) {
+  const version = snapshotVersion()
   if (!silent) loading.value = true
   try {
     const [board, storeData, productData] = await Promise.all([boardService.inventory(), mastersService.stores(), mastersService.products('inventory')])
-    acceptSnapshot(board); stores.value = storeData; products.value = productData; errorMessage.value = ''
+    acceptSnapshot(board, version); stores.value = storeData; products.value = productData; errorMessage.value = ''
   } catch { errorMessage.value = '棚卸表を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
 }
 const live = provideLiveBoard('inventory', () => load(true))
-const { realtimeState, acceptSnapshot } = useRealtimeBoard('inventory', data, live.reconcile)
+const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('inventory', data, live.reconcile)
 onMounted(load)
 </script>
 

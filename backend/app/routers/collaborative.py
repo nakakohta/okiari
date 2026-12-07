@@ -307,15 +307,21 @@ def _inventory_replace(row: dict, user_id: str) -> None:
 
 
 @router.get("/{key}", response_model=None)
-def read_board(key: str, current_user: AuthenticatedUser, after_revision: int | None = None) -> dict | Response:
+def read_board(
+    key: str, current_user: AuthenticatedUser, after_revision: int | None = None, after_scope: str | None = None,
+) -> dict | Response:
     board = _board(key)
     store_ids = _allowed_store_ids(current_user, edit=False) if key == "drink-refill" else None
-    if after_revision == board["revision"] and store_ids is None:
+    scope = None if store_ids is None else ",".join(str(id_) for id_ in sorted(store_ids))
+    if after_revision == board["revision"] and after_scope == scope:
         return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
-    return {
+    snapshot = {
         "board": board,
         **{table: _active_rows(table, int(board["id"]), store_ids) for table in BOARD_TABLES[key]},
     }
+    if scope is not None:
+        snapshot["store_scope"] = scope
+    return snapshot
 
 
 @router.post("/{key}/{resource}", status_code=201)

@@ -4,6 +4,7 @@ import { boardService } from '@/lib/services'
 import { compareBoardOrder, nextBoardOrder } from '@/lib/boardOrder'
 import { readInputValue } from '@/lib/liveInput'
 import { liveFieldKey, useLiveBoard } from '@/composables/useLiveBoard'
+import { useCreatedBoardRecord } from '@/composables/useRealtimeBoard'
 import { createAutosaveQueue } from '@/lib/autosave'
 import type { MDTableCell, MDTableColumn, MDTableLock, MDTableRow } from '@/lib/types'
 
@@ -29,6 +30,7 @@ const popupRowId = ref<number | null>(null)
 const autosave = createAutosaveQueue()
 const composing = new Set<string>()
 const live = useLiveBoard()
+const acceptCreated = useCreatedBoardRecord()
 
 const boothGroups = {
   first: ['CSL', 'VIP(ブルー)', 'VIP(レッド)', 'その他'],
@@ -155,15 +157,15 @@ function selectBooth(row: MDTableRow, booth: string) {
 
 async function addRow() {
   try {
-    await boardService.create('meal-drink', 'md-rows', { floor_group: props.floorGroup, booth_type: props.floorGroup, booth: '', custom_booth: '', sort_order: nextBoardOrder(localRows.value) })
-    emit('refresh')
+    const created = await boardService.create<MDTableRow>('meal-drink', 'md-rows', { floor_group: props.floorGroup, booth_type: props.floorGroup, booth: '', custom_booth: '', sort_order: nextBoardOrder(localRows.value) })
+    if (!acceptCreated?.('mdtable_rows', created)) emit('refresh')
   } catch { emit('error', '行を追加できませんでした。') }
 }
 
 async function addColumn() {
   try {
-    await boardService.create('meal-drink', 'md-columns', { floor_group: props.floorGroup, title: `商品名${localColumns.value.length + 1}`, sort_order: nextBoardOrder(localColumns.value) })
-    emit('refresh')
+    const created = await boardService.create<MDTableColumn>('meal-drink', 'md-columns', { floor_group: props.floorGroup, title: `商品名${localColumns.value.length + 1}`, sort_order: nextBoardOrder(localColumns.value) })
+    if (!acceptCreated?.('mdtable_columns', created)) emit('refresh')
   } catch { emit('error', '列を追加できませんでした。') }
 }
 

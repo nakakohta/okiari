@@ -4,6 +4,7 @@ import { boardService } from '@/lib/services'
 import { compareBoardOrder, nextBoardOrder } from '@/lib/boardOrder'
 import { readInputValue } from '@/lib/liveInput'
 import { liveFieldKey, useLiveBoard } from '@/composables/useLiveBoard'
+import { useCreatedBoardRecord } from '@/composables/useRealtimeBoard'
 import {
   createAutosaveQueue,
   normalizePostgresInteger,
@@ -32,6 +33,7 @@ const modeMessage = ref('')
 const autosave = createAutosaveQueue()
 const composing = new Set<string>()
 const live = useLiveBoard()
+const acceptCreated = useCreatedBoardRecord()
 
 const sortedRows = computed(() => [...localRows.value].sort(compareBoardOrder))
 const visibleRows = computed(() => prepareMode.value
@@ -39,8 +41,9 @@ const visibleRows = computed(() => prepareMode.value
   : sortedRows.value)
 
 watch(() => props.rows, (rows) => {
+  const previous = new Map(localRows.value.map((row) => [row.id, row]))
   localRows.value = rows.map((incoming) => {
-    const current = localRows.value.find((row) => row.id === incoming.id)
+    const current = previous.get(incoming.id)
     const merged = { ...incoming }
     for (const field of ['item_name', 'max_quantity', 'requested_quantity', 'note'] as EditableField[]) {
       const liveValue = live?.getValue('d-rows', incoming.id, field)
@@ -122,11 +125,11 @@ async function setStatus(status: DTableRow['status']) {
 
 async function addRow() {
   try {
-    await boardService.create('drink-refill', 'd-rows', {
+    const created = await boardService.create<DTableRow>('drink-refill', 'd-rows', {
       store_id: props.storeId, scope: props.scope, item_name: '', max_quantity: 0,
       requested_quantity: 0, note: '', status: 'pending', sort_order: nextBoardOrder(localRows.value),
     })
-    emit('refresh')
+    if (!acceptCreated?.('dtable_rows', created)) emit('refresh')
   } catch { emit('error', '行を追加できませんでした。') }
 }
 

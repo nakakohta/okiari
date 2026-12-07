@@ -4,6 +4,7 @@ import { boardService } from '@/lib/services'
 import { compareBoardOrder, moveBoardRecord, nextBoardOrder } from '@/lib/boardOrder'
 import { readInputValue } from '@/lib/liveInput'
 import { liveFieldKey, useLiveBoard } from '@/composables/useLiveBoard'
+import { useCreatedBoardRecord } from '@/composables/useRealtimeBoard'
 import {
   createAutosaveQueue,
   normalizePostgresInteger,
@@ -29,6 +30,7 @@ const draggedRow = ref<number | null>(null)
 const autosave = createAutosaveQueue()
 const composing = new Set<string>()
 const live = useLiveBoard()
+const acceptCreated = useCreatedBoardRecord()
 
 const sortedRows = computed(() => [...localRows.value].sort(compareBoardOrder))
 function containersFor(rowId: number) { return localContainers.value.filter((item) => item.row_id === rowId).sort(compareBoardOrder) }
@@ -90,15 +92,15 @@ function save(resource: 'mf-rows' | 'mf-containers', id: number, field: RowField
 
 async function addRow() {
   try {
-    await boardService.create<MFTableRow>('meal-food', 'mf-rows', { section_id: props.sectionId, icon: '🍚', item_name: '', subtext: '', note: '', sort_order: nextBoardOrder(localRows.value) })
-    emit('refresh')
+    const created = await boardService.create<MFTableRow>('meal-food', 'mf-rows', { section_id: props.sectionId, icon: '🍚', item_name: '', subtext: '', note: '', sort_order: nextBoardOrder(localRows.value) })
+    if (!acceptCreated?.('mftable_rows', created)) emit('refresh')
   } catch { emit('error', '品目を追加できませんでした。') }
 }
 
 async function addContainer(row: MFTableRow) {
   try {
-    await boardService.create('meal-food', 'mf-containers', { row_id: row.id, name: '', container_type: 'register', quantity: 0, sort_order: nextBoardOrder(containersFor(row.id)) })
-    emit('refresh')
+    const created = await boardService.create<MFTableContainer>('meal-food', 'mf-containers', { row_id: row.id, name: '', container_type: 'register', quantity: 0, sort_order: nextBoardOrder(containersFor(row.id)) })
+    if (!acceptCreated?.('mftable_containers', created)) emit('refresh')
   } catch { emit('error', '容器を追加できませんでした。') }
 }
 

@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -19,6 +20,7 @@ from app.routers.live_collaboration import (
     collaboration_websocket,
     manager,
 )
+from app.supabase_client import broadcast_live_field
 
 
 def user(role: str = "admin") -> CurrentUser:
@@ -27,6 +29,17 @@ def user(role: str = "admin") -> CurrentUser:
         profile={"is_active": True},
         role={"code": role},
     )
+
+
+class LivePreviewTransportTests(unittest.TestCase):
+    @patch("app.supabase_client._realtime_http.post")
+    def test_one_connection_timeout_resends_the_same_private_preview(self, post) -> None:
+        request = httpx.Request("POST", "https://example.test")
+        post.side_effect = [httpx.ConnectTimeout("network", request=request), httpx.Response(202, request=request)]
+        broadcast_live_field("board:drink-refill:store:1:preview", {"value": 5})
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+        self.assertTrue(post.call_args.kwargs["json"]["messages"][0]["private"])
 
 
 class TicketTests(unittest.TestCase):

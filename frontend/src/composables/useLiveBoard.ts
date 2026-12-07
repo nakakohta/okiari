@@ -4,6 +4,7 @@ import { isAxiosError } from 'axios'
 import { boardService, type BoardKey, type BoardResource } from '@/lib/services'
 import type { BoardChange } from '@/lib/boardRealtime'
 import { useBoardChannels } from './useBoardChannels'
+import { normalizePostgresInteger } from '@/lib/autosave'
 
 export interface LiveFieldRelations {
   row_id?: number
@@ -44,6 +45,7 @@ export interface LiveBoardContext {
 }
 
 const liveBoardKey = Symbol('live-board')
+const numericFields = new Set(['max_quantity', 'requested_quantity', 'expected_quantity', 'actual_quantity', 'quantity'])
 
 function fieldKey(resource: BoardResource, recordId: number, field: string, relations?: LiveFieldRelations) {
   if (resource === 'md-cells' && relations?.row_id && relations.column_id) {
@@ -134,6 +136,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       queued.delete(key)
       previewing.add(key)
       const { type: _type, ...preview } = change
+      if (numericFields.has(preview.field) && preview.value !== '') preview.value = normalizePostgresInteger(preview.value)
       let delay = 100
       void boardService.preview(board, preview).catch((error: unknown) => {
         const status = isAxiosError(error) ? error.response?.status : undefined
@@ -158,21 +161,22 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     if (saving.has(key) || pending.get(key) !== edit || composing.has(key)) return
     saving.add(key)
     const { change } = edit
+    const value = numericFields.has(change.field) ? normalizePostgresInteger(change.value) : change.value
     try {
       if (change.resource === 'md-cells' && change.relations) {
         const recordId = cellIds.get(key) ?? change.recordId
         if (recordId > 0) {
-          await boardService.update(board, change.resource, recordId, { [change.field]: change.value })
+          await boardService.update(board, change.resource, recordId, { [change.field]: value })
         } else {
           const created = await boardService.create<{ id: number }>(board, change.resource, {
             ...change.relations,
-            [change.field]: change.value,
+            [change.field]: value,
           })
           change.recordId = created.id
           cellIds.set(key, created.id)
         }
       } else {
-        await boardService.update(board, change.resource, change.recordId, { [change.field]: change.value })
+        await boardService.update(board, change.resource, change.recordId, { [change.field]: value })
       }
       if (pending.get(key) === edit) pending.delete(key)
       if (queued.get(key) === change) queued.delete(key)
@@ -185,6 +189,8 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
           // A newer database event can arrive while this request is pending.
           if (values.get(key) !== canonical.value) apply({ ...change, value: canonical.value }, key)
           values.delete(key)
+        } else if (value !== change.value) {
+          apply({ ...change, value }, key)
         }
         deferred.delete(key)
       }
@@ -225,6 +231,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   function changeField(resource: BoardResource, recordId: number, field: string, value: unknown, relations: LiveFieldRelations | undefined, preview: boolean) {
       const key = fieldKey(resource, recordId, field, relations)
       const previous = pending.get(key)
+      if (!preview && previous && previous.change.value === value) return
       if (previous) clearTimeout(previous.timer)
       const sequence = ++clientSeq
       const change: LiveFieldChange = {

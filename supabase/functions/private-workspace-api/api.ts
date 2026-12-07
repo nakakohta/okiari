@@ -485,18 +485,19 @@ async function replaceInventory(context: AuthContext, row: JsonRecord) {
   if (result.error) throw new ApiError(502, 'Inventory could not be saved')
 }
 
-async function readBoard(context: AuthContext, key: string, afterRevision: string | null) {
+async function readBoard(context: AuthContext, key: string, afterRevision: string | null, afterScope: string | null) {
   const board = await getBoard(context, key)
   const storeIds = key === 'drink-refill' && context.roleCode !== 'admin' && context.roleCode !== 'leader'
     ? context.assignments.filter((assignment) => assignment.can_view).map((assignment) => assignment.store_id)
     : undefined
-  if (afterRevision === String(board.revision) && storeIds === undefined) {
+  const scope = storeIds === undefined ? null : [...storeIds].sort((left, right) => left - right).join(',')
+  if (afterRevision === String(board.revision) && afterScope === scope) {
     return new Response(null, { status: 204, headers: { 'Cache-Control': 'private, no-store' } })
   }
   const entries = await Promise.all(
     BOARD_TABLES[key].map(async (table) => [table, await activeRows(context, table, Number(board.id), storeIds)] as const),
   )
-  return { board, ...Object.fromEntries(entries) }
+  return { board, ...(scope === null ? {} : { store_scope: scope }), ...Object.fromEntries(entries) }
 }
 
 async function createBoardResource(context: AuthContext, key: string, resource: string, request: Request) {
@@ -1014,7 +1015,9 @@ async function route(context: AuthContext, request: Request, url: URL, env: ApiE
   const resourceMatch = pathname.match(/^\/boards\/([^/]+)\/([^/]+)$/)
   if (resourceMatch && request.method === 'POST') return createBoardResource(context, resourceMatch[1], resourceMatch[2], request)
   const boardMatch = pathname.match(/^\/boards\/([^/]+)$/)
-  if (boardMatch && request.method === 'GET') return readBoard(context, boardMatch[1], url.searchParams.get('after_revision'))
+  if (boardMatch && request.method === 'GET') {
+    return readBoard(context, boardMatch[1], url.searchParams.get('after_revision'), url.searchParams.get('after_scope'))
+  }
 
   throw new ApiError(404, 'API route not found')
 }
