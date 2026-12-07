@@ -277,8 +277,29 @@ async function activeRows(context: AuthContext, table: string, boardId: number, 
   const orderColumn = ['mdtable_cells', 'dtable_locks', 'mdtable_locks'].includes(table) ? 'id' : 'sort_order'
   query = query.order(orderColumn)
   if (orderColumn !== 'id') query = query.order('id')
+  if (table === 'mdtable_cells') {
+    const cells: JsonRecord[] = []
+    const pageSize = 500
+    for (let offset = 0; ; offset += pageSize) {
+      const result = await query.range(offset, offset + pageSize - 1)
+      const page = ensureResult(result.data as JsonRecord[] | null, result.error, 'Board rows could not be loaded')
+      cells.push(...page)
+      if (page.length < pageSize) return cells
+    }
+  }
   const result = await query
   return ensureResult(result.data as JsonRecord[] | null, result.error, 'Board rows could not be loaded')
+}
+
+async function mealDrinkCellCoordinates(context: AuthContext, boardId: unknown, values: JsonRecord) {
+  const rowId = requiredInteger(values.row_id, 'row_id')
+  const columnId = requiredInteger(values.column_id, 'column_id')
+  const [row, column] = await Promise.all([
+    getRow(context, 'mdtable_rows', rowId), getRow(context, 'mdtable_columns', columnId),
+  ])
+  if ([row, column].some((item) => item.board_id !== boardId || item.deleted_at)) throw new ApiError(404, 'Row or column not found')
+  if (row.floor_group !== column.floor_group) throw new ApiError(400, 'Row and column must share a floor')
+  return { row_id: rowId, column_id: columnId }
 }
 
 function resolveResource(boardKey: string, resource: string) {
@@ -367,16 +388,7 @@ async function previewBoardField(context: AuthContext, key: string, request: Req
   let topic = `board:${key}:preview`
   let relations: JsonRecord | undefined
   if (resource === 'md-cells' && !recordId) {
-    const coordinates = asRecord(payload.relations)
-    const rowId = requiredInteger(coordinates.row_id, 'row_id')
-    const columnId = requiredInteger(coordinates.column_id, 'column_id')
-    const [row, column] = await Promise.all([
-      getRow(context, 'mdtable_rows', rowId), getRow(context, 'mdtable_columns', columnId),
-    ])
-    if ([row, column].some((item) => item.board_id !== board.id || item.deleted_at) || row.floor_group !== column.floor_group) {
-      throw new ApiError(404, 'Row or column not found')
-    }
-    relations = { row_id: rowId, column_id: columnId }
+    relations = await mealDrinkCellCoordinates(context, board.id, asRecord(payload.relations))
     const values = validateValues(resource, { ...relations, [field]: checkedValue }, true)
     await requireBoardWrite(context, resource, values)
   } else {
@@ -385,7 +397,7 @@ async function previewBoardField(context: AuthContext, key: string, request: Req
     if (existing.board_id !== board.id || existing.deleted_at) throw new ApiError(404, 'Row not found')
     const values = validateValues(resource, { [field]: checkedValue }, false)
     await requireBoardWrite(context, resource, values, existing)
-    if (resource === 'md-cells') relations = { row_id: existing.row_id, column_id: existing.column_id }
+    if (resource === 'md-cells') relations = await mealDrinkCellCoordinates(context, board.id, existing)
     if (resource === 'd-rows') topic = `board:${key}:store:${existing.store_id}:preview`
   }
   const secret = serviceKey(env)
@@ -473,11 +485,14 @@ async function replaceInventory(context: AuthContext, row: JsonRecord) {
   if (result.error) throw new ApiError(502, 'Inventory could not be saved')
 }
 
-async function readBoard(context: AuthContext, key: string) {
+async function readBoard(context: AuthContext, key: string, afterRevision: string | null) {
   const board = await getBoard(context, key)
   const storeIds = key === 'drink-refill' && context.roleCode !== 'admin' && context.roleCode !== 'leader'
     ? context.assignments.filter((assignment) => assignment.can_view).map((assignment) => assignment.store_id)
     : undefined
+  if (afterRevision === String(board.revision) && storeIds === undefined) {
+    return new Response(null, { status: 204, headers: { 'Cache-Control': 'private, no-store' } })
+  }
   const entries = await Promise.all(
     BOARD_TABLES[key].map(async (table) => [table, await activeRows(context, table, Number(board.id), storeIds)] as const),
   )
@@ -490,10 +505,11 @@ async function createBoardResource(context: AuthContext, key: string, resource: 
   const payload = await body(request)
   const values = validateValues(resource, asRecord(payload.values), true)
   await requireBoardWrite(context, resource, values)
-  const insert = { ...values, board_id: board.id, created_by: context.userId, updated_by: context.userId }
+  const insert = { ...values, board_id: board.id, updated_by: context.userId }
+  if (resource === 'md-cells') Object.assign(insert, await mealDrinkCellCoordinates(context, board.id, values))
   const query = resource === 'md-cells'
-    ? context.client.from(table).upsert(insert, { onConflict: 'board_id,row_id,column_id' }).select('*').single()
-    : context.client.from(table).insert(insert).select('*').single()
+    ? context.client.from(table).upsert({ ...insert, updated_at: now() }, { onConflict: 'row_id,column_id' }).select('*').single()
+    : context.client.from(table).insert({ ...insert, created_by: context.userId }).select('*').single()
   const result = await query
   const created = ensureResult(result.data as JsonRecord | null, result.error, 'Row could not be created')
   if (resource === 'm-rows') await replaceInventory(context, created)
@@ -507,6 +523,7 @@ async function updateBoardResource(context: AuthContext, key: string, resource: 
   if (Number(existing.board_id) !== Number(board.id) || existing.deleted_at) throw new ApiError(404, 'Row not found')
   const payload = await body(request)
   const values = validateValues(resource, asRecord(payload.values), false)
+  if (resource === 'md-cells') await mealDrinkCellCoordinates(context, board.id, existing)
   await requireBoardWrite(context, resource, values, existing)
   let query = context.client
     .from(table)
@@ -997,7 +1014,7 @@ async function route(context: AuthContext, request: Request, url: URL, env: ApiE
   const resourceMatch = pathname.match(/^\/boards\/([^/]+)\/([^/]+)$/)
   if (resourceMatch && request.method === 'POST') return createBoardResource(context, resourceMatch[1], resourceMatch[2], request)
   const boardMatch = pathname.match(/^\/boards\/([^/]+)$/)
-  if (boardMatch && request.method === 'GET') return readBoard(context, boardMatch[1])
+  if (boardMatch && request.method === 'GET') return readBoard(context, boardMatch[1], url.searchParams.get('after_revision'))
 
   throw new ApiError(404, 'API route not found')
 }
@@ -1006,7 +1023,7 @@ export async function handleApiRequest(request: Request, env: ApiEnv) {
   try {
     const context = await requireAuth(request, env)
     const result = await route(context, request, new URL(request.url), env)
-    return Response.json(result)
+    return result instanceof Response ? result : Response.json(result)
   } catch (error) {
     if (error instanceof ApiError) return Response.json({ detail: error.message }, { status: error.status })
     console.error('Unhandled API error', error)

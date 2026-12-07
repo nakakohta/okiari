@@ -23,7 +23,7 @@ function load(file, mocks = {}, globals = {}) {
   return module.exports
 }
 const order = load('src/lib/boardOrder.ts')
-const { mergeBoardChange } = load('src/lib/boardRealtime.ts')
+const { mergeBoardChange, reconcileBoardSnapshot } = load('src/lib/boardRealtime.ts')
 const { readInputValue } = load('src/lib/liveInput.ts')
 const ids = records => Array.from(records, record => record.id)
 
@@ -45,6 +45,35 @@ test('late updates do not resurrect deleted rows but different-row events surviv
   mergeBoardChange(state, change(2, 8))
   assert.deepEqual(ids(state.dtable_rows), [2])
 })
+test('a snapshot repairs missed deletes and edits using the last snapshot revision', async () => {
+  const initial = { board: { key: 'meal-drink', revision: 1 }, mdtable_rows: [{ id: 2 }], mdtable_cells: [{ id: 3, value: 'old' }] }
+  const fresh = { board: { key: 'meal-drink', revision: 4 }, mdtable_rows: [], mdtable_cells: [{ id: 3, value: 'new' }, { id: 4 }] }
+  const data = { value: structuredClone(initial) }
+  const pendingTimers = new Map()
+  let timerId = 0, connection, receive
+  const requests = [], repairs = []
+  const { useRealtimeBoard } = load('src/composables/useRealtimeBoard.ts', {
+    vue: { ref: value => ({ value }), onMounted() {}, onUnmounted() {} },
+    '@/lib/services': { boardService: { async sync(...args) { requests.push(args); return fresh } } },
+    '@/lib/boardRealtime': { mergeBoardChange, reconcileBoardSnapshot },
+    './useBoardChannels': { useBoardChannels(_board, _event, onReceive, onConnection) { receive = onReceive; connection = onConnection } },
+  }, {
+    document: { visibilityState: 'visible' },
+    setTimeout: callback => { pendingTimers.set(++timerId, callback); return timerId },
+    clearTimeout: id => pendingTimers.delete(id),
+  })
+  const { acceptSnapshot } = useRealtimeBoard('meal-drink', data, change => repairs.push(change))
+  acceptSnapshot(initial)
+  receive({ boardKey: 'meal-drink', revision: 4, table: 'mdtable_cells', operation: 'INSERT', record: { id: 4 }, oldRecord: null })
+  acceptSnapshot({ ...initial, board: { ...initial.board, revision: 2 } })
+  assert.equal(data.value.board.revision, 4)
+  connection('error')
+  for (const run of [...pendingTimers.values()]) run()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(requests, [['meal-drink', 1]])
+  assert.equal(data.value, fresh)
+  assert.deepEqual(repairs.map(change => change.operation), ['INSERT', 'DELETE', 'UPDATE'])
+})
 test('append uses maximum rank, not count after deletions', () => {
   assert.equal(order.nextBoardOrder([{ id: 1, sort_order: 0 }, { id: 3, sort_order: 8 }]), 9)
 })
@@ -61,6 +90,28 @@ test('input value comes from DOM, including uncommitted Japanese and empty numbe
   assert.equal(readInputValue({ target: { type: 'number', value: '12' } }), 12)
 })
 
+test('rapid inventory selections send one save at a time and keep the latest selection', async () => {
+  const { createAutosaveQueue } = load('src/lib/autosave.ts', { axios: {} })
+  const queue = createAutosaveQueue()
+  const writes = []
+  let finishFirst
+  queue.schedule('1:product_id', async () => {
+    writes.push(1)
+    await new Promise(resolve => { finishFirst = resolve })
+  })
+  queue.flush('1:product_id')
+  queue.flush('1:product_id')
+  queue.schedule('1:product_id', async () => { writes.push(2) })
+  queue.flush('1:product_id')
+  queue.schedule('1:product_id', async () => { writes.push(3) })
+  queue.flushAll()
+  queue.stop()
+  assert.deepEqual(writes, [1])
+  finishFirst()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(writes, [1, 3])
+})
+
 async function clients(service, viewStores = []) {
   const channels = []
   const timers = new Map()
@@ -68,7 +119,7 @@ async function clients(service, viewStores = []) {
   const globals = {
     document: { activeElement: null }, HTMLInputElement: class {}, HTMLTextAreaElement: class {},
     crypto: { randomUUID: () => 'client-' + ++clientId },
-    setTimeout: callback => { timers.set(++timerId, callback); return timerId },
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId },
     clearTimeout: id => timers.delete(id),
   }
   const supabase = {
@@ -88,6 +139,7 @@ async function clients(service, viewStores = []) {
   const boardService = {
     ...service,
     async preview(_board, payload) {
+      if (service.preview) await service.preview(_board, payload)
       channels.forEach(peer => peer.handler({ payload: { ...payload, type: 'field_changed' } }))
     },
   }
@@ -105,8 +157,12 @@ async function clients(service, viewStores = []) {
     await Promise.all(mounted.map(fn => fn()))
     return context
   }
-  const tick = async () => {
-    const tasks = [...timers.values()]; timers.clear(); tasks.forEach(fn => fn())
+  const tick = async (through = Infinity) => {
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+    for (const [id, task] of [...timers]) {
+      if (task.delay > through || !timers.delete(id)) continue
+      task.callback()
+    }
     for (let i = 0; i < 8; i++) await Promise.resolve()
   }
   return { left: await create(0), right: await create(1), tick, channels }
@@ -124,20 +180,25 @@ test('IME previews reflect before Enter; only committed text is saved', async ()
   left.preview('d-rows', 12, 'item_name', 'お')
   assert.equal(right.getValue('d-rows', 12, 'item_name'), 'お')
   left.preview('d-rows', 12, 'item_name', 'おちゃ')
+  await tick(100)
   assert.equal(right.getValue('d-rows', 12, 'item_name'), 'おちゃ')
   await tick(); assert.equal(writes.length, 0)
   left.edit('d-rows', 12, 'item_name', 'お茶')
+  await tick(100)
   assert.equal(right.getValue('d-rows', 12, 'item_name'), 'お茶')
   await tick(); assert.equal(writes.length, 1)
   assert.equal(writes[0][3].item_name, 'お茶')
 })
-test('Backspace and edits on different row IDs are broadcast immediately', async () => {
-  const { left, right } = await clients({ update: async () => {} })
+test('rapid typing is coalesced and the final backspace reaches the other user', async () => {
+  const { left, right, tick } = await clients({ update: async () => {} })
   left.edit('d-rows', 1, 'item_name', 'abc')
+  left.edit('d-rows', 1, 'item_name', 'abcd')
   left.edit('d-rows', 1, 'item_name', 'ab')
   left.edit('d-rows', 2, 'item_name', 'other')
-  assert.equal(right.getValue('d-rows', 1, 'item_name'), 'ab')
+  assert.equal(right.getValue('d-rows', 1, 'item_name'), 'abc')
   assert.equal(right.getValue('d-rows', 2, 'item_name'), 'other')
+  await tick(100)
+  assert.equal(right.getValue('d-rows', 1, 'item_name'), 'ab')
 })
 test('slow saves are serialized and cannot roll back newer typing', async () => {
   const writes = []
@@ -168,6 +229,21 @@ test('DB acknowledgement retires the preview; older DB updates cannot erase newe
   left.reconcile(change('old'))
   assert.equal(left.getValue('d-rows', 2, 'item_name'), 'new')
   left.reconcile(change('new'))
+  assert.equal(left.getValue('d-rows', 2, 'item_name'), undefined)
+})
+test('a newer canonical event received during a save is shown when that save finishes', async () => {
+  let finish
+  const { left, tick } = await clients({ update: async () => new Promise(resolve => { finish = resolve }) })
+  left.edit('d-rows', 2, 'item_name', 'my value')
+  await tick(300)
+  left.reconcile({ table: 'dtable_rows', operation: 'UPDATE',
+    record: { id: 2, item_name: 'last saved', updated_at: new Date(Date.now() + 100).toISOString() },
+    oldRecord: { id: 2, item_name: 'my value' },
+  })
+  assert.equal(left.getValue('d-rows', 2, 'item_name'), 'my value')
+  finish()
+  await tick(0)
+  assert.equal(left.lastChange.value.value, 'last saved')
   assert.equal(left.getValue('d-rows', 2, 'item_name'), undefined)
 })
 test('deleting MD row or column also cancels unsaved cell creation', async () => {

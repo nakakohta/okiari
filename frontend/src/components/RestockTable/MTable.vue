@@ -64,12 +64,13 @@ function schedule(row: MTableRow, field: Field, event?: Event) {
     onError: (willRetry) => emit('error', willRetry
       ? '通信が不安定なため、棚卸内容の保存を再試行します。'
       : '棚卸内容を保存できませんでした。内容を確認してもう一度入力してください。'),
+    onRecovered: () => emit('refresh'),
   })
 }
 function save(row: MTableRow, field: Field) {
   if (live && ['expected_quantity', 'actual_quantity', 'note'].includes(field)) { live.flush('m-rows', row.id, field); return }
   const timerKey = `${row.id}:${field}`
-  if (!autosave.has(timerKey)) schedule(row, field)
+  if (field === 'store_id' || field === 'product_id' || !autosave.has(timerKey)) schedule(row, field)
   autosave.flush(timerKey)
 }
 async function addRow() {

@@ -40,6 +40,7 @@ async function withDatabase(
       mftable_sections: { id: 10, board_id: 5, store_id: 2 },
       mdtable_rows: { id: 10, board_id: 5, floor_group: 'first', booth: 'Store One' },
       mdtable_columns: { id: 11, board_id: 5, floor_group: 'first' },
+      mdtable_cells: { id: 12, board_id: 5, row_id: 10, column_id: 11, value: '12' },
       stores: { id: 1 },
       dtable_locks: { column_key: 'name' },
     }
@@ -129,5 +130,22 @@ Deno.test('preview publishes an authorized provisional cell without saving it', 
         payload: { ...payload, type: 'field_changed' },
       }],
     })
+  })
+})
+
+Deno.test('a new meal drink cell uses its row and column as the upsert key', async () => {
+  await withDatabase({}, async (writes) => {
+    const response = await call('/boards/meal-drink/md-cells', 'POST', {
+      values: { row_id: 10, column_id: 11, value: '12' },
+    })
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).id, 12)
+    assert.equal(writes.length, 1)
+    const request = writes[0]
+    assert.equal(new URL(request.url).searchParams.get('on_conflict'), 'row_id,column_id')
+    assert.match(request.headers.get('prefer') ?? '', /resolution=merge-duplicates/)
+    const fields = await request.json()
+    assert.deepEqual(Object.keys(fields).sort(), ['board_id', 'column_id', 'row_id', 'updated_at', 'updated_by', 'value'])
+    assert.equal(fields.updated_by, actor)
   })
 })

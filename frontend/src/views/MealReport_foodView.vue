@@ -6,7 +6,6 @@ import MFTable from '@/components/RestockTable/MFTable.vue'
 import { provideLiveBoard } from '@/composables/useLiveBoard'
 import { useRealtimeBoard } from '@/composables/useRealtimeBoard'
 import { boardService, mastersService } from '@/lib/services'
-import { mergeBoardChange } from '@/lib/boardRealtime'
 import { compareBoardOrder, moveBoardRecord, nextBoardOrder } from '@/lib/boardOrder'
 import { useAuthStore } from '@/stores/auth'
 import type { MealFoodBoardData, MFTableSection, Store } from '@/lib/types'
@@ -25,7 +24,7 @@ async function load(silent = false) {
   if (!silent) loading.value = true
   try {
     const [board, storeData] = await Promise.all([boardService.mealFood(), mastersService.stores()])
-    data.value = board; stores.value = storeData; errorMessage.value = ''
+    acceptSnapshot(board); stores.value = storeData; errorMessage.value = ''
   } catch { errorMessage.value = '食数報告（フード）を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
 }
@@ -63,9 +62,7 @@ async function drop(targetId: number) {
   catch { errorMessage.value = '売店の並び順を保存できませんでした。' }
 }
 const live = provideLiveBoard('meal-food', () => load(true))
-const { realtimeState } = useRealtimeBoard('meal-food', () => load(true), (change) => (
-  data.value ? mergeBoardChange(data.value as MealFoodBoardData & Record<string, unknown>, change, live.reconcile) : false
-))
+const { realtimeState, acceptSnapshot } = useRealtimeBoard('meal-food', data, live.reconcile)
 onMounted(load)
 </script>
 

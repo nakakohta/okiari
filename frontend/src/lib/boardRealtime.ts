@@ -13,6 +13,26 @@ export interface BoardChange {
 type BoardState = { board: SharedBoard } & Record<string, unknown>
 const receivedRevisions = new WeakMap<BoardState, { snapshot: number; records: Map<string, number> }>()
 
+export function reconcileBoardSnapshot(previous: BoardState, fresh: BoardState, reconcile: (change: BoardChange) => void) {
+  const { key: boardKey, revision } = fresh.board
+  for (const [table, rows] of Object.entries(fresh)) {
+    if (!Array.isArray(rows)) continue
+    const previousRows = previous[table]
+    if (!Array.isArray(previousRows)) continue
+    const oldRecords = new Map(previousRows.map((row) => [row.id, row]))
+    for (const record of rows) {
+      const oldRecord = oldRecords.get(record.id)
+      oldRecords.delete(record.id)
+      if (!oldRecord || Object.keys(record).some((field) => record[field] !== oldRecord[field])) {
+        reconcile({ boardKey, revision, table, operation: oldRecord ? 'UPDATE' : 'INSERT', record, oldRecord: oldRecord ?? null })
+      }
+    }
+    for (const oldRecord of oldRecords.values()) {
+      reconcile({ boardKey, revision, table, operation: 'DELETE', record: null, oldRecord })
+    }
+  }
+}
+
 export function mergeBoardChange(state: BoardState, change: BoardChange, onAccepted?: (change: BoardChange) => void): boolean {
   if (change.boardKey !== state.board.key) return false
   const current = state[change.table]

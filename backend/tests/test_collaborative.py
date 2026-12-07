@@ -1,5 +1,6 @@
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import call, patch
 
 from fastapi import HTTPException
 
@@ -7,10 +8,13 @@ from app.core.auth import CurrentUser
 from app.routers.collaborative import (
     ClearPayload,
     LockPayload,
+    ResourcePayload,
     POSTGRES_INTEGER_MAX,
+    _active_rows,
     _require_write,
     _validate_values,
     clear_board,
+    create_resource,
     delete_resource,
     read_board,
     update_lock,
@@ -61,7 +65,7 @@ class CollaborativeValidationTests(unittest.TestCase):
 
 class CollaborativePermissionTests(unittest.TestCase):
     @patch("app.routers.collaborative._active_rows", return_value=[])
-    @patch("app.routers.collaborative._board", return_value={"id": 5})
+    @patch("app.routers.collaborative._board", return_value={"id": 5, "revision": 0})
     @patch("app.routers.collaborative._allowed_store_ids", return_value=[2])
     def test_drink_board_filters_rows_and_locks_by_view_assignments(self, allowed, _, rows) -> None:
         viewer = user("viewer")
@@ -137,6 +141,55 @@ class CollaborativePermissionTests(unittest.TestCase):
                 user("sub_leader"),
             )
         self.assertEqual(context.exception.status_code, 403)
+
+
+class MealDrinkCellTests(unittest.TestCase):
+    @patch("app.routers.collaborative.supabase")
+    @patch("app.routers.collaborative._board", return_value={"id": 5})
+    @patch("app.routers.collaborative._row")
+    def test_cell_creation_upserts_with_the_actual_schema(self, row, _, database) -> None:
+        row.side_effect = [{"board_id": 5, "floor_group": "first"}] * 2
+        table = database.table.return_value
+        table.upsert.return_value.select.return_value.execute.return_value = SimpleNamespace(data=[{"id": 12}])
+        editor = user("admin")
+        self.assertEqual(create_resource("meal-drink", "md-cells", ResourcePayload(values={
+            "row_id": 2, "column_id": 3, "value": "12",
+        }), editor), {"id": 12})
+        args, kwargs = table.upsert.call_args
+        values = args[0]
+        self.assertEqual(kwargs, {"on_conflict": "row_id,column_id"})
+        self.assertEqual(set(values), {"row_id", "column_id", "board_id", "value", "updated_by", "updated_at"})
+        self.assertEqual(values["updated_by"], editor.auth_user_id)
+        self.assertEqual(row.call_args_list, [call("mdtable_rows", 2), call("mdtable_columns", 3)])
+
+    @patch("app.routers.collaborative.supabase")
+    @patch("app.routers.collaborative._board", return_value={"id": 5})
+    @patch("app.routers.collaborative._row")
+    def test_deleted_row_does_not_accept_a_queued_cell_write(self, row, _, database) -> None:
+        row.side_effect = [{"board_id": 5, "deleted_at": "deleted"}, {"board_id": 5}]
+        with self.assertRaises(HTTPException) as error:
+            create_resource("meal-drink", "md-cells", ResourcePayload(values={
+                "row_id": 2, "column_id": 3, "value": "12",
+            }), user("admin"))
+        self.assertEqual(error.exception.status_code, 404)
+        database.table.assert_not_called()
+
+    @patch("app.routers.collaborative.supabase")
+    def test_board_reads_cells_past_the_api_row_limit(self, database) -> None:
+        query = database.table.return_value.select.return_value.eq.return_value.order.return_value
+        query.range.return_value.execute.side_effect = [
+            SimpleNamespace(data=[{"id": id_} for id_ in range(500)]),
+            SimpleNamespace(data=[{"id": id_} for id_ in range(500, 1000)]),
+            SimpleNamespace(data=[{"id": 1000}]),
+        ]
+        self.assertEqual(_active_rows("mdtable_cells", 5)[-1], {"id": 1000})
+        self.assertEqual(query.range.call_args_list, [call(0, 499), call(500, 999), call(1000, 1499)])
+
+    @patch("app.routers.collaborative._active_rows")
+    @patch("app.routers.collaborative._board", return_value={"id": 5, "revision": 42})
+    def test_unchanged_revision_skips_table_reads(self, _, rows) -> None:
+        self.assertEqual(read_board("meal-drink", user("viewer"), after_revision=42).status_code, 204)
+        rows.assert_not_called()
 
 
 if __name__ == "__main__":

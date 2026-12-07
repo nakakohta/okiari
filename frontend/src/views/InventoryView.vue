@@ -6,7 +6,6 @@ import MTable from '@/components/RestockTable/MTable.vue'
 import { provideLiveBoard } from '@/composables/useLiveBoard'
 import { useRealtimeBoard } from '@/composables/useRealtimeBoard'
 import { boardService, mastersService } from '@/lib/services'
-import { mergeBoardChange } from '@/lib/boardRealtime'
 import { useAuthStore } from '@/stores/auth'
 import type { InventoryBoardData, Product, Store } from '@/lib/types'
 
@@ -20,14 +19,12 @@ async function load(silent = false) {
   if (!silent) loading.value = true
   try {
     const [board, storeData, productData] = await Promise.all([boardService.inventory(), mastersService.stores(), mastersService.products('inventory')])
-    data.value = board; stores.value = storeData; products.value = productData; errorMessage.value = ''
+    acceptSnapshot(board); stores.value = storeData; products.value = productData; errorMessage.value = ''
   } catch { errorMessage.value = '棚卸表を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
 }
 const live = provideLiveBoard('inventory', () => load(true))
-const { realtimeState } = useRealtimeBoard('inventory', () => load(true), (change) => (
-  data.value ? mergeBoardChange(data.value as InventoryBoardData & Record<string, unknown>, change, live.reconcile) : false
-))
+const { realtimeState, acceptSnapshot } = useRealtimeBoard('inventory', data, live.reconcile)
 onMounted(load)
 </script>
 

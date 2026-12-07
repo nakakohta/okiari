@@ -1,43 +1,85 @@
-import { onUnmounted, ref } from 'vue'
-import type { BoardKey } from '@/lib/services'
-import type { BoardChange } from '@/lib/boardRealtime'
-import type { RealtimeConnectionState } from '@/composables/useRealtimeRefresh'
+import { onMounted, onUnmounted, ref, type Ref } from 'vue'
+import { boardService, type BoardKey } from '@/lib/services'
+import { mergeBoardChange, reconcileBoardSnapshot, type BoardChange } from '@/lib/boardRealtime'
+import type { SharedBoard } from '@/lib/types'
+import type { RealtimeConnectionState } from './useRealtimeRefresh'
 import { useBoardChannels } from './useBoardChannels'
 
-export function useRealtimeBoard(
+export function useRealtimeBoard<T extends { board: SharedBoard }>(
   board: BoardKey,
-  refresh: () => Promise<void> | void,
-  applyChange?: (change: BoardChange) => boolean | void,
+  data: Ref<T | null>,
+  reconcile: (change: BoardChange) => void,
   viewStores?: () => number[],
 ) {
   const realtimeState = ref<RealtimeConnectionState>('connecting')
-  let timer: ReturnType<typeof setTimeout> | null = null
-  let subscribedOnce = false
+  let snapshotRevision: number | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let urgent = false
+  let syncing = false
+  let refreshRequested = false
+  let disposed = false
 
-  function scheduleRefresh() {
-    if (timer) clearTimeout(timer)
+  function acceptSnapshot(fresh: T) {
+    if (disposed) return
+    const current = data.value
+    // A response started before a Realtime event may arrive after that event.
+    if (current && fresh.board.revision < current.board.revision) return
+    if (current) reconcileBoardSnapshot(current, fresh, reconcile)
+    data.value = fresh
+    snapshotRevision = fresh.board.revision
+  }
+
+  function scheduleSync(delay: number) {
+    clearTimeout(timer)
+    urgent = delay === 250
     timer = setTimeout(() => {
-      timer = null
-      void refresh()
-    }, 250)
+      urgent = false
+      void sync()
+    }, delay)
+  }
+
+  async function sync() {
+    if (disposed || document.visibilityState === 'hidden') return
+    if (syncing) { refreshRequested = true; return }
+    syncing = true
+    try {
+      // Request from the last full snapshot so a newer event for another row
+      // cannot hide a notification that was missed in between.
+      const fresh = await boardService.sync<T>(board, snapshotRevision)
+      if (fresh) acceptSnapshot(fresh)
+    } catch {
+      // Keep displaying the last successful snapshot during an outage.
+    } finally {
+      syncing = false
+      if (!disposed) scheduleSync(refreshRequested ? 250 : realtimeState.value === 'connected' ? 15_000 : 5_000)
+      refreshRequested = false
+    }
+  }
+
+  function requestSync() {
+    if (syncing) refreshRequested = true
+    else if (!urgent) scheduleSync(250)
   }
 
   useBoardChannels(board, 'changed', (payload) => {
     const change = payload as BoardChange | undefined
-    if (change && applyChange && applyChange(change) !== false) return
-    scheduleRefresh()
+    if (change && data.value && mergeBoardChange(data.value, change, reconcile)) return
+    requestSync()
   }, (state) => {
     realtimeState.value = state
-    if (state === 'connected') {
-      if (subscribedOnce) void refresh()
-      subscribedOnce = true
-    }
+    requestSync()
   }, viewStores)
 
+  onMounted(() => {
+    scheduleSync(5_000)
+    document.addEventListener('visibilitychange', requestSync)
+  })
   onUnmounted(() => {
-    if (timer) clearTimeout(timer)
+    disposed = true
+    clearTimeout(timer)
+    document.removeEventListener('visibilitychange', requestSync)
     realtimeState.value = 'closed'
   })
 
-  return { realtimeState }
+  return { realtimeState, acceptSnapshot }
 }

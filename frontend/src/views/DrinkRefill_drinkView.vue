@@ -6,7 +6,6 @@ import DTable from '@/components/RestockTable/DTable.vue'
 import { provideLiveBoard } from '@/composables/useLiveBoard'
 import { useRealtimeBoard } from '@/composables/useRealtimeBoard'
 import { boardService, mastersService } from '@/lib/services'
-import { mergeBoardChange } from '@/lib/boardRealtime'
 import { useAuthStore } from '@/stores/auth'
 import type { DrinkBoardData, Store } from '@/lib/types'
 
@@ -32,7 +31,7 @@ async function load(silent = false) {
   try {
     const [storeData, board] = await Promise.all([mastersService.stores(), boardService.drink()])
     stores.value = storeData
-    data.value = board
+    acceptSnapshot(board)
     errorMessage.value = ''
   } catch { errorMessage.value = 'ドリンク補充表を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
@@ -41,9 +40,7 @@ function rows(storeId: number, scope: 'drink' | 'consumable') { return data.valu
 function locks(storeId: number, scope: 'drink' | 'consumable') { return data.value?.dtable_locks.filter((lock) => lock.store_id === storeId && lock.scope === scope) ?? [] }
 const viewStores = () => activeStores.value.map((store) => store.id)
 const live = provideLiveBoard('drink-refill', () => load(true), viewStores)
-const { realtimeState } = useRealtimeBoard('drink-refill', () => load(true), (change) => (
-  data.value ? mergeBoardChange(data.value as DrinkBoardData & Record<string, unknown>, change, live.reconcile) : false
-), viewStores)
+const { realtimeState, acceptSnapshot } = useRealtimeBoard('drink-refill', data, live.reconcile, viewStores)
 onMounted(load)
 </script>
 

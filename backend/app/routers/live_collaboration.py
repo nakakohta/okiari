@@ -28,6 +28,7 @@ from app.routers.collaborative import (
     _active_rows,
     _allowed_store_ids,
     _board,
+    _meal_drink_cell_row,
     _require_write,
     _resource,
     _row,
@@ -923,13 +924,8 @@ def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: 
         if payload.relations is None:
             raise bad_request("Meal drink cell coordinates are required")
         relations = payload.relations.model_dump()
-        row = _row("mdtable_rows", relations["row_id"])
-        column = _row("mdtable_columns", relations["column_id"])
-        if any(item["board_id"] != board["id"] or item.get("deleted_at") for item in (row, column)):
-            raise not_found("Row or column not found")
-        if row["floor_group"] != column["floor_group"]:
-            raise bad_request("Row and column must share a floor")
-        _require_write(current_user, payload.resource, {**relations, payload.field: value})
+        cell_row = _meal_drink_cell_row(board["id"], relations)
+        _require_write(current_user, payload.resource, {**relations, payload.field: value}, cell_row=cell_row)
     else:
         if not payload.recordId:
             raise bad_request("A row identifier is required")
@@ -938,7 +934,10 @@ def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: 
             raise not_found("Row not found")
         if payload.resource == "md-cells":
             relations = {key: existing[key] for key in ("row_id", "column_id")}
-        _require_write(current_user, payload.resource, {payload.field: value}, existing)
+            cell_row = _meal_drink_cell_row(board["id"], relations)
+            _require_write(current_user, payload.resource, {payload.field: value}, existing, cell_row=cell_row)
+        else:
+            _require_write(current_user, payload.resource, {payload.field: value}, existing)
         if payload.resource == "d-rows":
             topic = f"board:{board_key}:store:{existing['store_id']}:preview"
     message = payload.model_dump(exclude={"relations"})
@@ -947,6 +946,8 @@ def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: 
     try:
         broadcast_live_field(topic, {**message, "type": "field_changed"})
     except httpx.HTTPError as exc:
+        reason = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+        logger.warning("Supabase Realtime preview failed for %s: %s", board_key, reason)
         raise HTTPException(status_code=502, detail="Live preview could not be sent") from exc
 
 
