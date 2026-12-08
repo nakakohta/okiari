@@ -131,6 +131,34 @@ def main():
         expect(field_b).to_have_value(held)
         left.reload()
         expect(field_a).to_have_value(held)
+        expect(left.get_by_text("● リアルタイム接続中")).to_be_visible()
+        left.context.set_offline(True)
+        left.evaluate("window.okiariTestSockets.forEach(socket => socket.close())")
+        expect(left.get_by_text("● 再接続中")).to_be_visible()
+        stale = f"切断中の変換 {uuid4().hex[:8]}"
+        field_a.focus()
+        field_a.evaluate("""(input, value) => {
+            input.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+            input.value = value;
+            input.dispatchEvent(new InputEvent('input', {bubbles: true, isComposing: true}));
+        }""", stale)
+        latest = f"別端末で保存 {uuid4().hex[:8]}"
+        with right.expect_response(lambda response: response.url.endswith("/live/commit") and response.status == 200):
+            field_b.fill(latest)
+            field_b.blur()
+        left.context.set_offline(False)
+        expect(left.get_by_text("● リアルタイム接続中")).to_be_visible()
+        completed = f"変換確定 {uuid4().hex[:8]}"
+        def rejected_draft(response):
+            return (response.url.endswith("/live/preview") and response.status == 409
+                    and response.request.post_data_json.get("value") == completed)
+        with left.expect_response(rejected_draft):
+            field_a.evaluate("""(input, value) => {
+                input.value = value;
+                input.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true, data: value}));
+            }""", completed)
+            field_a.blur()
+        expect(field_a).to_have_value(latest)
         left.screenshot(path=str(args.output / "desktop.png"), full_page=True)
         right.screenshot(path=str(args.output / "mobile-emulation.png"), full_page=True)
         outside = [url for url in request_urls if not url.startswith(args.url + "/")
@@ -138,7 +166,7 @@ def main():
         assert not outside, "Browser made unexpected cross-origin requests"
         assert not errors, f"Unexpected browser errors: {errors}"
         browser.close()
-    print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, expiry, offline draft and refetch")
+    print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, expiry, offline draft and IME conflict")
     print(f"One browser reconnect and refetch sample: {recovery_ms:.0f} ms")
 
 

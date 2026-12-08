@@ -109,7 +109,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   const reservations = new WeakMap<LiveFieldChange, Promise<number>>()
   const queued = new Map<string, LiveFieldChange>()
   const previewing = new Set<string>()
-  const composing = new Set<string>()
+  const composing = new Map<string, { revision: number | undefined; guarded: boolean }>()
   const saving = new Set<string>()
   let clientSeq = 0
   let ready = false
@@ -261,11 +261,17 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       clearTimeout(edit.timer)
       pending.delete(key)
     }
-    for (const key of composing) if (predicate(key)) composing.delete(key)
+    for (const key of composing.keys()) if (predicate(key)) composing.delete(key)
     for (const key of remotePreviews.keys()) if (predicate(key)) removeRemotePreview(key)
     for (const collection of [revisions, committed, values, queued]) {
       for (const key of collection.keys()) if (predicate(key)) collection.delete(key)
     }
+  }
+
+  function startComposition(key: string) {
+    if (composing.has(key)) return
+    const draftRevision = pending.get(key)?.change.baseRevision
+    composing.set(key, { revision: draftRevision ?? boardRevision(), guarded: !epoch || draftRevision !== undefined })
   }
 
   function changeField(resource: BoardResource, recordId: number, field: string, value: unknown, relations: LiveFieldRelations | undefined, preview: boolean) {
@@ -274,6 +280,10 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       const previous = pending.get(key)
       if (!preview && previous && previous.change.value === value) return
       if (previous) clearTimeout(previous.timer)
+      if (preview) startComposition(key)
+      const composition = composing.get(key)
+      const draftRevision = composition?.guarded ? composition.revision : !epoch ? boardRevision() : undefined
+      const baseRevision = previous?.change.baseRevision ?? draftRevision
       const sequence = ++clientSeq
       const change: LiveFieldChange = {
         type: 'field_changed',
@@ -283,14 +293,13 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
         value,
         revision: 0,
         epoch,
-        ...(!epoch ? { baseRevision: boardRevision() } : {}),
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
         clientId,
         clientSeq: sequence,
         ...(relations ? { relations } : {}),
       }
       values.set(key, value)
       if (preview) {
-        composing.add(key)
         pending.delete(key)
       } else {
         composing.delete(key)
@@ -309,7 +318,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     beginComposition(resource, recordId, field, relations) {
       const key = fieldKey(resource, recordId, field, relations)
       removeRemotePreview(key)
-      composing.add(key)
+      startComposition(key)
       const active = document.activeElement
       if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && active.dataset.liveField === key) {
         values.set(key, active.value)
@@ -377,6 +386,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     ready = state === 'connected'
     epoch = nextEpoch
     if (!ready) {
+      for (const composition of composing.values()) composition.guarded = true
       for (const key of remotePreviews.keys()) expireRemotePreview(key)
     } else {
       // Reconnect with the revision visible when the input was made. The

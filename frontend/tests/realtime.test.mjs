@@ -173,7 +173,7 @@ async function clients(service) {
         mounted.push(() => { channels.push({ handler: receive, connection }); connection('connected', 1) })
       } },
     }, globals)
-    const context = provideLiveBoard('drink-refill', () => {}, () => 18)
+    const context = provideLiveBoard('drink-refill', () => {}, () => service.currentBoardRevision?.() ?? 18)
     await Promise.all(mounted.map(fn => fn()))
     return context
   }
@@ -234,6 +234,29 @@ test('an edit made while reconnecting waits for a new epoch and keeps its origin
   assert.equal(previews[0].epoch, 2)
   assert.equal(previews[0].baseRevision, 18)
   assert.equal(writes.length, 1)
+})
+
+test('IME composition that spans a disconnect keeps the original board revision when committed', async () => {
+  for (const beganOffline of [false, true]) {
+    let boardRevision = 18
+    const previews = []
+    const { left, channels, tick } = await clients({
+      currentBoardRevision: () => boardRevision,
+      preview: async (_board, payload) => previews.push(payload),
+    })
+    if (beganOffline) channels[0].connection('error')
+    left.beginComposition('d-rows', 12, 'note')
+    if (!beganOffline) channels[0].connection('error')
+    left.preview('d-rows', 12, 'note', 'へんかん')
+    boardRevision = 19
+    channels[0].connection('connected', 2)
+    await tick(100)
+    left.edit('d-rows', 12, 'note', '変換')
+    await tick()
+    assert.equal(previews.at(-1).value, '変換')
+    assert.equal(previews.at(-1).baseRevision, 18)
+    assert.equal(previews.at(-1).epoch, 2)
+  }
 })
 test('rapid typing is coalesced and the final backspace reaches the other user', async () => {
   const { left, right, tick } = await clients({ update: async () => {} })
