@@ -8,6 +8,8 @@
 
 外部非公開・合成データでの隔離デプロイの準備は **Pass**。認証済み能動DASTは **Not run**。実VPS構成と公開TLS、実データ移行、チームの実環境受入は **Team pending**。CaddyのHigh 2件が残っているため本番リリースは **Blocked**。 [監査結果](security/security-review.md)・[チーム手順](deployment.md)
 
+隔離デプロイ用の実行時SHAのpush・PRの両方で CI が成功した。 [push CI](https://github.com/nakakohta/okiari/actions/runs/48166495395)・[PR CI](https://github.com/nakakohta/okiari/actions/runs/48166513062)
+
 ## 対象とベースライン
 
 基準 `524259d1bd10f7dcee0e81b33639122a79f45146`。2026-12-08 JST、Windows + Docker Desktop 29.9.3 の Linux コンテナ、PostgreSQL 17.12。別の Compose プロジェクトと合成データで検証。旧DBはカタログと集計のみを照合し、public 23テーブル、移行履歴11件、プロフィール6件、プロフィールなし1件を確認。対応 bcrypt 形式・メール・状態の条件を満たしたプロフィールは6件。ハッシュ、メール、業務レコード、旧セッションの実データ抽出は未実施。旧Edge 2関数はいずれも ACTIVE、実際の利用経路とデプロイ内容の照合は残件です。

@@ -8,7 +8,7 @@
 
 ## 抽出・照合
 
-抽出担当者の管理端末で、旧DBの正規ホストと信頼するCA、専用の読み取り資格を設定します。`/private/okiari-bundle` は新規のパスです。`PGPASSFILE` は管理端末上で `0600`。対象の切替責任者が旧環境の書き込み凍結とバックアップを確認してから実行します。
+抽出担当者の管理端末に `uv` と候補SHAのソースを用意し、旧DBの正規ホストと信頼するCA、専用の読み取り資格を設定します。`/private/okiari-bundle` は新規のパスです。`PGPASSFILE` は管理端末上で `0600`。対象の切替責任者が旧環境の書き込み凍結とバックアップを確認してから実行します。
 
 ```sh
 export LEGACY_SOURCE_URL='postgresql://readonly@実DBの正規ホスト名/対象DB?sslrootcert=/private/old-db-ca.pem'

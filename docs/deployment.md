@@ -38,6 +38,7 @@ export OKIARI_STAGE_DIR=/srv/okiari/pg-stage
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$OKIARI_STAGE_DIR"
 export OKIARI_ENV_FILE="$OKIARI_STAGE_DIR/compose.env"
 (
+    set -e
     set -o noclobber
     umask 077
     openssl rand -hex 32 > "$OKIARI_STAGE_DIR/db-owner"
@@ -122,6 +123,24 @@ bash scripts/restore.sh /private/backup.pgdump.age /private/age-identity okiari_
 ```
 
 復元先は `okiari_restore_check`。通常APIの接続先 `okiari` とは別DBなので、照合とスモークは復元専用の接続を明示して行う。新規バックアップはセッションとその編集レシートの行を除外し、旧バックアップからの復元時もセッションを消去する。UUID・件数・制約・店舗割当・業務履歴・監査、セッション0件を確認し、新規ログインと全4ボードを照合する。復元失敗時は作成済みの試験DBを公開経路に接続せず、原因を確認して別の新規DB名で再試行する。
+
+照合済みの復元DBでサービスを再開すると承認された場合は、同じ復元専用プロジェクトのまま、試験ログインからログアウトする。Composeの標準接続先名に復元DBを移して起動する。復元プロジェクトにアプリコンテナがなく、初期化直後の `okiari` にユーザーテーブルがなく、`okiari_restore_empty` が存在しない場合だけ実行する。元のプロジェクトとVolumeを保持する。
+
+```sh
+(
+    set -e
+    app_containers=$("${restore[@]}" ps --all --quiet backend frontend)
+    test -z "$app_containers"
+    empty=$("${restore[@]}" exec -T db psql -X -At -v ON_ERROR_STOP=1 \
+        -U okiari_owner -d okiari -c 'SELECT count(*) FROM pg_stat_user_tables')
+    test "$empty" = 0
+    "${restore[@]}" exec -T db psql -X -v ON_ERROR_STOP=1 -U okiari_owner -d postgres -c \
+        'BEGIN; ALTER DATABASE okiari RENAME TO okiari_restore_empty; ALTER DATABASE okiari_restore_check RENAME TO okiari; COMMIT;'
+    bash deploy-rental-server.sh --existing-proxy "$OKIARI_DEPLOY_SHA"
+)
+```
+
+復元側の `/api/ready`、新規ログイン、業務データ、WSSを再確認する。公開経路を切り替える場合は書き込み凍結と差分保全を確認し、[本番の切り替えと復旧](migration.md#本番の切り替えと復旧) の承認後に実施する。
 
 障害時は `docker compose ps`、`docker compose logs --tail 100`、`/health`、`/ready`、Caddyログを確認する。起動やマイグレーション失敗時は、新版の起動状態とDB履歴を調べ、復旧先を決める。適用済みの未知のマイグレーションや欠番は拒否される。既存DBを再作成せず、過去SHAで再起動する場合は現DBのスキーマ互換性を先に確認する。書き込み開始後の新旧差分は [切り戻し手順](migration.md#本番の切り替えと復旧) に従って保全する。
 
