@@ -11,3 +11,25 @@
 Dockerfile の固定済み OS 修正は、公開された更新バージョンと検証済みダイジェストに合わせて更新します。ビルド・診断・隔離試験を実行し、ビルド済みイメージのダイジェストを採用SHAと一緒に記録します。試験用の Caddy ビルドは既存本番 Caddy と別管理です。既存ホストネットワークで採用する場合はポート80/443の bind 権限と既存 Volume の所有権・復元を確認します。
 
 更新前と初回切替前は暗号化した全DBバックアップを作成します。`bash scripts/backup.sh /private/backup.pgdump.age /private/age-recipients`。別ホストまたは別の隔離 Compose プロジェクトで `bash scripts/restore.sh /private/backup.pgdump.age /private/age-id okiari_restore_check` を実行し、ユーザー、資格情報、店舗割当、マスター、作業表と監査の照合・ログインを確認します。バックアップ先、検証周期、RPO/RTO、保持と廃棄期間は組織運用として決定します。GitHub権限、SSH、VPS契約、更新窓口、バックアップ鍵と担当責任を卒業前に組織へ移管します。
+
+## 本番の読み取り専用事前確認
+
+本番アクセスの個別承認後、現用版を稼働させたまま、担当者が以下を確認する。採取値は権限を限定した運用記録へ保管する。
+
+```sh
+uname -sr
+free -h
+df -h /
+docker version
+docker compose version
+docker compose ls
+docker ps --format '{{.Names}} {{.Image}} {{.Ports}}'
+sudo ss -lntup
+sudo ufw status verbose
+sudo sshd -T | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication) '
+```
+
+1. 既設Caddyのコンテナ名と起動時の設定ファイルを確認し、`caddy version`、`caddy build-info`、`caddy adapt`、イメージのダイジェストからロード構成を照合する。管理API、外部から受け付ける認証・HTML処理ハンドラー、転送元、証明書ボリュームのアクセス権を確認する。
+2. 承認済み候補を現用版と異なるComposeプロジェクト、DB Volume、サブネット、Nginxのループバックポート、専用の秘密で起動する。現用Caddyの80/443と証明書Volumeは現用プロジェクトで使い続ける。候補の受入には、別の試験TLS経路を用い、公開経路を変更する際は別承認を得る。
+3. 公開前に実端末からHTTPS・WSS、証明書チェーン・IP SAN・更新、4ロールの業務経路、初期表示・保存・他端末への反映・再同期を測定する。SSH/UFWとAPI/DBの公開範囲、4GBホストで旧版と併存できる余力も確認する。
+4. [監査結果](security/security-review.md) のHigh、実環境での未確定事項、[実データ移行](migration.md) を確認し、リリース責任者の判定を記録する。
