@@ -51,6 +51,15 @@ fi
 "${compose[@]}" up -d --wait --wait-timeout 90 --no-build --pull never --no-deps frontend
 upstream=$("${compose[@]}" port frontend 8080)
 [[ $upstream =~ ^127\.0\.0\.1:[0-9]+$ ]]
-curl --fail --silent --show-error --noproxy '*' --retry 5 --max-time 5 "http://$upstream/api/ready"
-printf '\nGit revision %s\n' "$2"
-docker image inspect --format '{{.Id}} {{index .RepoTags 0}}' "okiari-backend-pg:$2" "okiari-frontend-pg:$2"
+status=$(curl --fail --silent --show-error --noproxy '*' --retry 5 --max-time 5 \
+    --output /dev/null --write-out '%{http_code}' "http://$upstream/api/ready")
+[[ $status == 200 ]]
+printf 'Git revision %s, local readiness HTTP %s\n' "$2" "$status"
+for service in backend frontend; do
+    tag="okiari-$service-pg:$2"
+    container=$("${compose[@]}" ps --quiet "$service")
+    running=$(docker inspect --format '{{.Image}}' "$container")
+    image=$(docker image inspect --format '{{.Id}}' "$tag")
+    [[ $running == "$image" ]] || { echo "Running $service image does not match $tag" >&2; exit 1; }
+    printf '%s %s\n' "$running" "$tag"
+done

@@ -48,6 +48,16 @@ class LegacyMigrationIntegration(unittest.TestCase):
         migrate(database)
         return database
 
+    def test_migrate_rejects_history_from_an_incompatible_revision(self):
+        owner = psycopg.connect(OWNER_URL, password=PASSWORD, autocommit=True)
+        self.addCleanup(owner.close)
+        self.assertTrue(owner.info.dbname.startswith("okiari_test") or owner.info.dbname == "okiari_check")
+        database = self.setup_database(owner)
+        database.execute("INSERT INTO migrations.applied (name, checksum) VALUES (%s, %s)",
+                         ("999_synthetic_future.sql", "test-only"))
+        with self.assertRaisesRegex(RuntimeError, "history is incompatible"):
+            migrate(database)
+
     def test_dry_run_atomicity_content_uuid_and_sequence(self):
         owner = psycopg.connect(OWNER_URL, password=PASSWORD, autocommit=True)
         self.addCleanup(owner.close)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-[[ $# == 3 && $1 == /* && $2 == /* && $3 =~ ^okiari_restore_[a-z0-9_]+$ ]] || {
+[[ $# == 3 && $1 == /* && $2 == /* && $3 =~ ^okiari_restore_[a-z0-9_]+$ && ${#3} -le 63 ]] || {
     echo "Usage: $0 /private/backup.pgdump.age /private/age-identity okiari_restore_NAME"; exit 2;
 }
 command -v age >/dev/null
@@ -10,6 +10,23 @@ command -v age >/dev/null
 : "${OKIARI_ENV_FILE:?Set the restore deployment environment file explicitly}"
 [[ $COMPOSE_PROJECT_NAME != "$OKIARI_SOURCE_PROJECT" ]] || { echo 'Restore requires a separate Compose project' >&2; exit 2; }
 compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$OKIARI_ENV_FILE" -f docker-compose.prod.yml)
+app_containers=$("${compose[@]}" ps --all --quiet backend frontend)
+[[ -z $app_containers ]] || { echo 'Use a restore project without application containers' >&2; exit 2; }
+target=$("${compose[@]}" ps --status running --quiet db)
+[[ -n $target && $target != *$'\n'* ]] || { echo 'Start exactly one restore database container' >&2; exit 2; }
+data_volume() {
+    docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$1"
+}
+volume=$(data_volume "$target")
+[[ $volume == "${COMPOSE_PROJECT_NAME}_postgres17_alpine_data" ]] || {
+    echo 'Restore database is not using its own Compose data volume' >&2; exit 2;
+}
+sources=$(docker ps --all --quiet --filter "label=com.docker.compose.project=$OKIARI_SOURCE_PROJECT" \
+    --filter 'label=com.docker.compose.service=db')
+for source in $sources; do
+    source_volume=$(data_volume "$source")
+    [[ $source_volume != "$volume" ]] || { echo 'Source and restore data volumes must differ' >&2; exit 2; }
+done
 # Authenticate the entire ciphertext before creating the scratch database.
 age --decrypt --identity "$2" "$1" >/dev/null
 "${compose[@]}" exec -T db createdb -U okiari_owner "$3"

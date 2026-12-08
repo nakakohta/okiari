@@ -26,6 +26,8 @@ def migrate(conn) -> None:
             "(name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())"
         )
         applied = dict(conn.execute("SELECT name, checksum FROM migrations.applied").fetchall())
+        if set(applied) != set(SQL_FILES[:len(applied)]):
+            raise RuntimeError("Applied migration history is incompatible with this revision")
         for name in SQL_FILES:
             source = (MIGRATIONS / name).read_bytes().replace(b"\r\n", b"\n")
             checksum = sha256(source).hexdigest()

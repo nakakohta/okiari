@@ -10,7 +10,8 @@ command -v age >/dev/null
 compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$OKIARI_ENV_FILE" -f docker-compose.prod.yml)
 tmp=$(mktemp -- "${1}.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
-"${compose[@]}" exec -T db pg_dump -U okiari_owner -d okiari --format=custom --exclude-table-data=public.app_sessions |
+"${compose[@]}" exec -T db pg_dump -U okiari_owner -d okiari --format=custom \
+    --exclude-table-data=public.app_sessions --exclude-table-data=public.board_edit_receipts |
     age --recipients-file "$2" --output "$tmp"
 ln -- "$tmp" "$1"
 printf 'Encrypted backup created. Verify by restoring to a separate database.\n'
