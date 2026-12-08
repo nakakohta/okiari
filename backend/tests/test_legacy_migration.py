@@ -2,17 +2,39 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import bcrypt
 import psycopg
 from psycopg import sql
 
-from app.legacy_migration import export_bundle, import_bundle
+from app.legacy_migration import export_bundle, import_bundle, main
 from app.manage import migrate, seed
 
 OWNER_URL = os.getenv("OKIARI_TEST_OWNER_URL")
 PASSWORD = os.getenv("OKIARI_TEST_OWNER_PASSWORD")
+
+
+class LegacyExportConnectionTests(unittest.TestCase):
+    @patch("app.legacy_migration.export_bundle", return_value={"tables": {}})
+    @patch("app.legacy_migration.psycopg.connect")
+    def test_export_requires_verified_tls_before_reading_source(self, connect, export):
+        source = "postgresql://fixture@example.invalid/old?sslmode=prefer"
+        connection = connect.return_value.__enter__.return_value
+        with (patch.dict(os.environ, {"LEGACY_SOURCE_URL": source}),
+              patch("sys.argv", ["legacy_migration", "export", "fixture", "--approved-live-export"])):
+            connection.pgconn.ssl_in_use = False
+            with self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 1)
+            export.assert_not_called()
+
+            connection.pgconn.ssl_in_use = True
+            with patch("builtins.print"):
+                main()
+        connect.assert_called_with(source, autocommit=True, sslmode="verify-full", gssencmode="disable")
+        export.assert_called_once()
 
 
 @unittest.skipUnless(OWNER_URL, "requires an isolated PostgreSQL owner connection")

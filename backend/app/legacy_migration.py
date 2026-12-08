@@ -232,10 +232,12 @@ def main():
         conninfo = os.environ["LEGACY_SOURCE_URL"]
     else:
         conninfo = os.environ["DATABASE_URL"]
-    options = {} if args.operation == "export" else connection_options()
+    options = {"sslmode": "verify-full", "gssencmode": "disable"} if args.operation == "export" else connection_options()
     try:
         with psycopg.connect(conninfo, autocommit=True, **options) as conn:
             if args.operation == "export":
+                if not conn.pgconn.ssl_in_use:
+                    parser.exit(1, "Export requires a TLS-verified connection to the legacy database.\n")
                 manifest = export_bundle(conn, args.directory.absolute())
                 print(f"Exported {len(manifest['tables'])} tables")
             else:
