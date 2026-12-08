@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import psycopg
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from app.core.postgres import connection_options
 from app.legacy_migration import read_private, write_private
@@ -24,6 +25,7 @@ from app.legacy_migration import read_private, write_private
 COOKIE = "__Host-okiari_session"
 DRINK = "drink-refill"
 INV = "inventory"
+PREVIEW_OBSERVATION_SECONDS = 2
 
 
 def provision(path, total):
@@ -81,7 +83,6 @@ async def run(opts):
     ws_origin = opts.url.replace("https://", "wss://", 1)
     counts = Counter()
     measurements = {name: [] for name in ("initial_api", "preview_peer", "commit", "changed_hint")}
-    observed = {}
     hint_observed = {}
     waiting = {}
     latest = {}
@@ -89,14 +90,22 @@ async def run(opts):
     barrier = asyncio.Barrier(opts.clients)
 
     async def receiver(socket, client_index, board):
-        async for frame in socket:
-            event = json.loads(frame)
-            if event["type"] == "field_changed":
-                key = (event["clientId"], event["clientSeq"])
-                if key in waiting and observed.pop((key, client_index), False):
-                    measurements["preview_peer"].append(perf_counter() - waiting.pop(key))
-            elif event["type"] == "changed":
-                hint_observed[(board, client_index)] = perf_counter()
+        try:
+            async for frame in socket:
+                event = json.loads(frame)
+                if event["type"] == "field_changed":
+                    key = (event["clientId"], event["clientSeq"])
+                    expected = waiting.get(key)
+                    if expected and expected[0] == client_index:
+                        measurements["preview_peer"].append(perf_counter() - expected[1])
+                        waiting.pop(key, None)
+                elif event["type"] == "changed":
+                    hint_observed[(board, client_index)] = perf_counter()
+        except ConnectionClosed as error:
+            code = error.rcvd.code if error.rcvd else "transport"
+            counts[f"ws_close_{code}"] += 1
+        else:
+            counts["ws_close_normal"] += 1
 
     async def editor(index, token):
         nonlocal started
@@ -132,8 +141,8 @@ async def run(opts):
                     value = (index * 10_000 + sequence) if field != "note" else f"load-{index}-{sequence}"
                     key = (own, sequence)
                     identity = {"clientId": own, "clientSeq": sequence}
-                    observed[(key, peer)] = True
-                    waiting[key] = perf_counter()
+                    waiting[key] = (peer, perf_counter())
+                    asyncio.get_running_loop().call_later(PREVIEW_OBSERVATION_SECONDS, waiting.pop, key, None)
                     try:
                         response = await api.post(f"/api/boards/{board}/live/preview", json={
                             **identity, "resource": resource, "recordId": record, "field": field,
@@ -160,10 +169,8 @@ async def run(opts):
                     except httpx.HTTPError as exc:
                         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "transport"
                         counts[f"error_{status}"] += 1
-                    finally:
-                        waiting.pop(key, None)
-                        observed.pop((key, peer), None)
                     await asyncio.sleep(opts.interval)
+                await asyncio.sleep(PREVIEW_OBSERVATION_SECONDS)
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -180,6 +187,7 @@ async def run(opts):
                 rows[record][field] != value for (key, record, field), (_, value) in latest.items() if key == board
             )
     print(json.dumps({"clients": opts.clients, "seconds": opts.duration, "interval_seconds": opts.interval,
+                      "preview_observation_seconds": PREVIEW_OBSERVATION_SECONDS,
                       "counts": counts, **{key: stats(values) for key, values in measurements.items()}}, indent=2))
     achieved = counts["applied"] + counts["conflict"]
     if (achieved < 0.99 * counts["attempted"] or counts["unexpected_final_values"] or

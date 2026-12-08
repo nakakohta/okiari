@@ -1,0 +1,45 @@
+{
+  "start": "2026-12-08T11:21:10.9268526+09:00",
+  "end": "2026-12-08T11:41:13.3712065+09:00",
+  "resourceSamples": 28,
+  "services": {
+    "db": {
+      "samples": 28,
+      "peakCpuPercentOfOneCore": 65.21,
+      "peakDockerStatsMiB": 80.75,
+      "containerMemoryLimit": "1GiB",
+      "peakProcessCount": 19,
+      "lastBlockIO": "963kB / 333MB"
+    },
+    "backend": {
+      "samples": 28,
+      "peakCpuPercentOfOneCore": 133.07,
+      "peakDockerStatsMiB": 61.79,
+      "containerMemoryLimit": "1.5GiB",
+      "peakProcessCount": 64,
+      "lastBlockIO": "901kB / 0B"
+    },
+    "frontend": {
+      "samples": 28,
+      "peakCpuPercentOfOneCore": 10.46,
+      "peakDockerStatsMiB": 4.668,
+      "containerMemoryLimit": "256MiB",
+      "peakProcessCount": 2,
+      "lastBlockIO": "786kB / 0B"
+    },
+    "caddy": {
+      "samples": 28,
+      "peakCpuPercentOfOneCore": 31.62,
+      "peakDockerStatsMiB": 28.95,
+      "containerMemoryLimit": "256MiB",
+      "peakProcessCount": 22,
+      "lastBlockIO": "77.8kB / 86kB"
+    }
+  },
+  "peakDbConnectionsIncludingSampler": 14,
+  "peakWaitingDbLocks": 7,
+  "peakDatabaseSizeBytes": 22533811,
+  "peakDatabaseDeadlocks": 0,
+  "reportedOOMKills": 0,
+  "peakContainerRestartCount": 0
+}
