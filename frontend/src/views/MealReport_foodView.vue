@@ -88,7 +88,6 @@ onMounted(load)
         <div class="section-left">:
           <span
           class="grip"
-          style="cursor: grab;"
           @mousedown="draggableId = section.id"
           @mouseup="draggableId = null"
           >⠿</span><select :value="section.store_id ?? ''" :disabled="!section.store_id || !auth.canEditStore(section.store_id)" @change="changeStore(section,$event)"><option v-for="store in availableStores" :key="store.id" :value="store.id">{{ store.name }}</option></select></div><button v-if="auth.canManage" class="delete" @click="removeSection(section)">削除</button></div>

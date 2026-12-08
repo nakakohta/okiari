@@ -75,7 +75,10 @@ def main():
             page.on("request", lambda request: request_urls.append(request.url))
             page.on("pageerror", lambda error: errors.append(str(error)))
             response = login(page, args.url, "admin@example.org", password)
-            assert "frame-ancestors 'none'" in response.headers.get("content-security-policy", "")
+            csp = response.headers.get("content-security-policy", "")
+            directives = [directive.strip() for directive in csp.split(";")]
+            assert "frame-ancestors 'none'" in directives
+            assert "style-src 'self'" in directives
             assert "camera=()" in response.headers.get("permissions-policy", "")
             for route in ROUTES:
                 page.goto(args.url + route, wait_until="networkidle")
