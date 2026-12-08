@@ -228,19 +228,24 @@ onBeforeUnmount(() => {
   autosave.stop()
 })
 
-const unsubscribeLive = live?.subscribe((change) => {
+const unsubscribeLive = live?.subscribe((change, restoreCommitted) => {
   if (change.resource === 'md-rows' && change.field === 'custom_booth') {
     const row = localRows.value.find((item) => item.id === change.recordId)
-    if (row) row.custom_booth = String(change.value ?? '')
+    const value = restoreCommitted ? props.rows.find((item) => item.id === change.recordId)?.custom_booth : change.value
+    if (row) row.custom_booth = String(value ?? '')
   } else if (change.resource === 'md-columns' && change.field === 'title') {
     const column = localColumns.value.find((item) => item.id === change.recordId)
-    if (column) column.title = String(change.value ?? '')
+    const value = restoreCommitted ? props.columns.find((item) => item.id === change.recordId)?.title : change.value
+    if (column) column.title = String(value ?? '')
   } else if (change.resource === 'md-cells' && change.field === 'value') {
     const cell = props.cells.find((item) => item.id === change.recordId)
     const rowId = change.relations?.row_id ?? cell?.row_id
     const columnId = change.relations?.column_id ?? cell?.column_id
     if (rowId && columnId && localRows.value.some(row => row.id === rowId) && localColumns.value.some(column => column.id === columnId)) {
-      values.value[key(rowId, columnId)] = String(change.value ?? '')
+      const value = restoreCommitted
+        ? props.cells.find((item) => item.row_id === rowId && item.column_id === columnId)?.value
+        : change.value
+      values.value[key(rowId, columnId)] = String(value ?? '')
     }
   }
 })

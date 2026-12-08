@@ -31,7 +31,7 @@ interface PendingEdit {
   failures: number
 }
 
-type FieldHandler = (change: LiveFieldChange) => void
+type FieldHandler = (change: LiveFieldChange, restoreCommitted: boolean) => void
 
 export interface LiveBoardContext {
   cancel(resource: BoardResource, recordId: number): void
@@ -104,7 +104,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   const committed = new Map<string, { revision: number; value: unknown }>()
   const values = new Map<string, unknown>()
   const pending = new Map<string, PendingEdit>()
-  const remoteTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const remotePreviews = new Map<string, { change: LiveFieldChange; timer: ReturnType<typeof setTimeout> }>()
   const reservations = new WeakMap<LiveFieldChange, Promise<number>>()
   const queued = new Map<string, LiveFieldChange>()
   const previewing = new Set<string>()
@@ -122,7 +122,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     const before = values.get(key)
     values.set(key, change.value)
     lastChange.value = change
-    for (const handler of handlers) handler(change)
+    for (const handler of handlers) handler(change, false)
     void preserveActiveSelection(key, before, change.value)
   }
 
@@ -134,6 +134,24 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     }, 50)
   }
 
+  function removeRemotePreview(key: string) {
+    const remote = remotePreviews.get(key)
+    if (!remote) return
+    clearTimeout(remote.timer)
+    remotePreviews.delete(key)
+    return remote.change
+  }
+
+  function expireRemotePreview(key: string) {
+    const change = removeRemotePreview(key)
+    if (!change || pending.has(key) || composing.has(key)) return
+    values.delete(key)
+    // A snapshot can reuse an unchanged record. Notify the table even when
+    // its committed props keep the same identity after the next refresh.
+    for (const handler of handlers) handler(change, true)
+    refreshSoon()
+  }
+
   function processChange(change: LiveFieldChange) {
     if (!change || change.type !== 'field_changed' || change.clientId === clientId) return
     const key = fieldKey(change.resource, change.recordId, change.field, change.relations)
@@ -141,13 +159,9 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     revisions.set(key, change.revision)
     if (pending.has(key) || composing.has(key) ||
         (document.activeElement as HTMLElement | null)?.dataset?.liveField === key) return
+    removeRemotePreview(key)
     apply(change, key)
-    clearTimeout(remoteTimers.get(key))
-    remoteTimers.set(key, setTimeout(() => {
-      remoteTimers.delete(key)
-      if (pending.has(key) || composing.has(key)) return
-      if (values.delete(key)) refreshSoon()
-    }, change.ttl ?? 2500))
+    remotePreviews.set(key, { change, timer: setTimeout(() => expireRemotePreview(key), change.ttl ?? 2500) })
   }
 
   function reserve(change: LiveFieldChange) {
@@ -240,11 +254,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       pending.delete(key)
     }
     for (const key of composing) if (predicate(key)) composing.delete(key)
-    for (const [key, timer] of remoteTimers) {
-      if (!predicate(key)) continue
-      clearTimeout(timer)
-      remoteTimers.delete(key)
-    }
+    for (const key of remotePreviews.keys()) if (predicate(key)) removeRemotePreview(key)
     for (const collection of [revisions, committed, values, queued]) {
       for (const key of collection.keys()) if (predicate(key)) collection.delete(key)
     }
@@ -252,6 +262,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
 
   function changeField(resource: BoardResource, recordId: number, field: string, value: unknown, relations: LiveFieldRelations | undefined, preview: boolean) {
       const key = fieldKey(resource, recordId, field, relations)
+      removeRemotePreview(key)
       const previous = pending.get(key)
       if (!preview && previous && previous.change.value === value) return
       if (previous) clearTimeout(previous.timer)
@@ -288,6 +299,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   const context: LiveBoardContext = {
     beginComposition(resource, recordId, field, relations) {
       const key = fieldKey(resource, recordId, field, relations)
+      removeRemotePreview(key)
       composing.add(key)
       const active = document.activeElement
       if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) && active.dataset.liveField === key) {
@@ -329,8 +341,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
         if (value !== change.oldRecord?.[field]) committed.set(key, { revision: change.revision, value })
         if (!composing.has(key) && (values.get(key) === value || !pending.has(key))) {
           values.delete(key)
-          clearTimeout(remoteTimers.get(key))
-          remoteTimers.delete(key)
+          removeRemotePreview(key)
         }
       }
     },
@@ -357,11 +368,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     ready = state === 'connected'
     epoch = nextEpoch
     if (!ready) {
-      for (const [key, timer] of remoteTimers) {
-        clearTimeout(timer)
-        if (!pending.has(key) && !composing.has(key)) values.delete(key)
-      }
-      remoteTimers.clear()
+      for (const key of remotePreviews.keys()) expireRemotePreview(key)
     } else sendPreviews()
   })
   onUnmounted(() => {
@@ -369,7 +376,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     ready = false
     clearTimeout(previewTimer)
     clearTimeout(refreshTimer)
-    for (const timer of remoteTimers.values()) clearTimeout(timer)
+    for (const key of remotePreviews.keys()) removeRemotePreview(key)
     queued.clear()
     for (const [key, edit] of pending) {
       clearTimeout(edit.timer)

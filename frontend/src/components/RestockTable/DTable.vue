@@ -165,11 +165,14 @@ onBeforeUnmount(() => {
   autosave.stop()
 })
 
-const unsubscribeLive = live?.subscribe((change) => {
+const unsubscribeLive = live?.subscribe((change, restoreCommitted) => {
   if (change.resource !== 'd-rows') return
   const row = localRows.value.find((item) => item.id === change.recordId)
   if (!row || !['item_name', 'max_quantity', 'requested_quantity', 'note'].includes(change.field)) return
-  ;(row as unknown as Record<string, unknown>)[change.field] = change.value
+  const field = change.field as EditableField
+  const committed = restoreCommitted ? props.rows.find((item) => item.id === row.id) : undefined
+  if (restoreCommitted && !committed) return
+  row[field] = (committed ? committed[field] : change.value) as never
 })
 </script>
 

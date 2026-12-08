@@ -62,6 +62,8 @@ def main():
         row_field = 'input[data-live-field^="d-rows:"][data-live-field$=":note"]'
         field_a = left.locator(row_field).first
         field_b = right.locator(row_field).first
+        committed = field_b.input_value()
+        abandoned = f"未確定 {uuid4().hex[:8]}"
         marker = f"共同編集中 {uuid4().hex[:8]}"
         commits = []
 
@@ -72,6 +74,13 @@ def main():
         field_a.focus()
         field_a.evaluate("""(input, value) => {
             input.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+            input.value = value;
+            input.dispatchEvent(new InputEvent('input', {bubbles: true, isComposing: true}));
+        }""", abandoned)
+        expect(field_b).to_have_value(abandoned, timeout=2500)
+        expect(field_b).to_have_value(committed, timeout=4000)
+        assert not commits, "An expired IME preview was committed"
+        field_a.evaluate("""(input, value) => {
             input.value = value;
             input.dispatchEvent(new InputEvent('input', {bubbles: true, isComposing: true}));
         }""", marker)
@@ -103,7 +112,7 @@ def main():
         assert not outside, "Browser made unexpected cross-origin requests"
         assert not errors, f"Unexpected browser errors: {errors}"
         browser.close()
-    print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, save and refetch")
+    print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, expiry, save and refetch")
     print(f"One browser reconnect and refetch sample: {recovery_ms:.0f} ms")
 
 

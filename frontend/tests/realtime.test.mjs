@@ -189,12 +189,15 @@ async function clients(service) {
 }
 test('server preview sequence discards late updates and an unconfirmed preview expires', async () => {
   const { left, channels, tick } = await clients({})
+  const visibleUpdates = []
+  left.subscribe((change, restoreCommitted) => visibleUpdates.push(restoreCommitted ? 'saved' : change.value))
   const event = { type: 'field_changed', resource: 'd-rows', recordId: 1, field: 'note', ttl: 500 }
   channels[0].handler({ ...event, value: 'newer', revision: 2 })
   channels[0].handler({ ...event, value: 'older', revision: 1 })
   assert.equal(left.getValue('d-rows', 1, 'note'), 'newer')
   await tick(550)
   assert.equal(left.getValue('d-rows', 1, 'note'), undefined)
+  assert.deepEqual(visibleUpdates, ['newer', 'saved'])
 })
 test('IME previews reflect before Enter; only committed text is saved', async () => {
   const writes = []
