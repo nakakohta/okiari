@@ -23,6 +23,10 @@ volume=$(data_volume "$target")
 }
 sources=$(docker ps --all --quiet --filter "label=com.docker.compose.project=$OKIARI_SOURCE_PROJECT" \
     --filter 'label=com.docker.compose.service=db')
+if [[ -z $sources && ${OKIARI_RESTORE_OFF_HOST:-0} != 1 ]]; then
+    echo 'Source container not found. Use off-host restore mode only for a verified backup from a different host.' >&2
+    exit 2
+fi
 for source in $sources; do
     source_volume=$(data_volume "$source")
     [[ $source_volume != "$volume" ]] || { echo 'Source and restore data volumes must differ' >&2; exit 2; }

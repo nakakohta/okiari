@@ -19,9 +19,16 @@ failed() {
 }
 trap failed ERR
 
+db_container=$("${compose[@]}" ps --all --quiet db)
+if [[ -z $db_container ]]; then
+    volumes=$(docker volume ls --quiet)
+    if grep -Fxq -- "${COMPOSE_PROJECT_NAME}_postgres17_alpine_data" <<<"$volumes"; then
+        echo 'Existing database volume has no container. Recover it with the approved database image first.' >&2
+        exit 1
+    fi
+fi
 # Build the application first and keep an existing DB on its current image.
 "${compose[@]}" build migrate frontend
-db_container=$("${compose[@]}" ps --all --quiet db)
 if [[ -z $db_container ]]; then
     "${compose[@]}" build db
 fi
