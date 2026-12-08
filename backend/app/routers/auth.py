@@ -124,9 +124,14 @@ def change_password(payload: PasswordChange, current_user: AuthenticatedUser, re
     stored = execute("SELECT password_hash FROM local_identities WHERE id = %s", (user_id,))[0]["password_hash"]
     if not verify_password(payload.current_password.get_secret_value(), stored)[0]:
         raise unauthorized()
-    execute("UPDATE local_identities SET password_hash = %s, must_change_password = false, "
-            "password_reset_expires_at = NULL WHERE id = %s",
-            (hash_password(payload.new_password.get_secret_value()), user_id))
+    changed = execute(
+        "UPDATE local_identities SET password_hash = %s, must_change_password = false, "
+        "password_reset_expires_at = NULL WHERE id = %s "
+        "AND (NOT must_change_password OR password_reset_expires_at > clock_timestamp()) RETURNING id",
+        (hash_password(payload.new_password.get_secret_value()), user_id),
+    )
+    if not changed:
+        raise unauthorized()
     revoke_user_sessions(user_id)
     issue_session(response, user_id)
     response.status_code = 204

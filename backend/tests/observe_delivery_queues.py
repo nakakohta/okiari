@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
+from functools import partial
 import json
 from threading import Lock
 from time import monotonic
@@ -20,6 +21,38 @@ async def observed_lifespan(app):
     incoming = Counter()
     peak = Counter()
     incoming_lock = Lock()
+    executor_lock = Lock()
+    executor_metrics = {}
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+
+    def observed_executor(executor, action, *args):
+        target = action.args[0] if isinstance(action, partial) and action.args else action
+        name = getattr(target, "__qualname__", "")
+        if name not in {"Transaction.finish", "authorize_sessions", "session_policies"}:
+            return run_in_executor(executor, action, *args)
+        key = f"{'default' if executor is None else 'dedicated'}:{name}"
+        queued = monotonic()
+        with executor_lock:
+            metrics = executor_metrics.setdefault(key, Counter())
+            metrics["submitted"] += 1
+            metrics["pending_peak"] = max(metrics["pending_peak"], metrics["submitted"] - metrics["started"])
+
+        def run():
+            started = monotonic()
+            with executor_lock:
+                metrics["started"] += 1
+                metrics["queue_ms_max"] = max(metrics["queue_ms_max"], round((started - queued) * 1000, 2))
+            try:
+                return action(*args)
+            finally:
+                with executor_lock:
+                    metrics["completed"] += 1
+                    metrics["execution_ms_max"] = max(
+                        metrics["execution_ms_max"], round((monotonic() - started) * 1000, 2),
+                    )
+
+        return run_in_executor(executor, run)
 
     def observe(queue, name, message_index):
         put = queue.put_nowait
@@ -56,6 +89,8 @@ async def observed_lifespan(app):
             clients = [client for group in hub.clients.values() for client in group]
             with incoming_lock:
                 submitted = dict(incoming)
+            with executor_lock:
+                executor_stats = {name: dict(metrics) for name, metrics in executor_metrics.items()}
             print("DELIVERY_SAMPLE " + json.dumps({
                 "utc": datetime.now(timezone.utc).isoformat(),
                 "clients": len(clients),
@@ -67,10 +102,12 @@ async def observed_lifespan(app):
                 "submitted_total": submitted,
                 "queue_total": dict(counters),
                 "pool": postgres.pool.get_stats(),
+                "executor": executor_stats,
             }), flush=True)
             peak.clear()
 
     hub.start, hub.add, hub.submit = observed_start, observed_add, observed_submit
+    loop.run_in_executor = observed_executor
     try:
         async with original_lifespan(app):
             sampler = asyncio.create_task(sample())
@@ -82,6 +119,7 @@ async def observed_lifespan(app):
                     await sampler
     finally:
         hub.start, hub.add, hub.submit = start, add, submit
+        loop.run_in_executor = run_in_executor
 
 
 original_lifespan = app.router.lifespan_context

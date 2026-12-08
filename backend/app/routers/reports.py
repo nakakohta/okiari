@@ -103,10 +103,10 @@ def _require_store_access(current_user: AuthenticatedUser, store_id: int, *, edi
         raise forbidden(f"Store {permission} permission is required")
 
 
-def _require_report_row(table: str, report_id: int) -> dict:
+def _require_report_row(table: str, report_id: int, columns: str = "id,store_id") -> dict:
     response = (
         repository.table(table)
-        .select("id,store_id")
+        .select(columns)
         .eq("id", report_id)
         .maybe_single()
         .execute()
@@ -353,7 +353,7 @@ def update_inventory_check(
     payload: InventoryCheckUpdate,
     current_user: BusinessEditorUser,
 ) -> dict:
-    row = _require_report_row("inventory_checks", report_id)
+    row = _require_report_row("inventory_checks", report_id, "id,store_id,actual_quantity,is_confirmed")
     _require_store_access(current_user, int(row["store_id"]), edit=True)
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
@@ -372,7 +372,7 @@ def update_inventory_check(
         .execute(),
         "Inventory check could not be updated",
     )
-    if updated["is_confirmed"]:
+    if updated["is_confirmed"] and (not row["is_confirmed"] or updated["actual_quantity"] != row["actual_quantity"]):
         _replace_inventory(
             int(updated["store_id"]),
             int(updated["product_id"]),

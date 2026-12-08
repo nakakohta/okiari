@@ -107,7 +107,8 @@ class CollaborativePermissionTests(unittest.TestCase):
         self.assertEqual(context.exception.status_code, 403)
 
     @patch("app.routers.collaborative._allowed_store_ids", return_value=[1])
-    def test_unassigned_section_can_be_assigned_to_an_allowed_store(self, _: object) -> None:
+    @patch("app.routers.collaborative._empty_unassigned_section", return_value=True)
+    def test_empty_unassigned_section_can_be_assigned_to_an_allowed_store(self, _empty, _allowed) -> None:
         _require_write(user("sub_leader"), "mf-sections", {"store_id": 1}, {"store_id": None})
 
     @patch("app.routers.collaborative._require_store_edit")

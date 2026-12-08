@@ -1,6 +1,7 @@
 """Authorize transient field previews and persist only explicitly committed edits."""
 
 import asyncio
+from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass, field as dataclass_field
 import json
@@ -17,7 +18,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import PoolTimeout, TooManyRequests
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from app.core.auth import BusinessEditorUser, CurrentUser, authenticate, cookie_name
+from app.core.auth import BusinessEditorUser, CurrentUser, SESSION_PATTERN, authenticate, cookie_name
 from app.core.errors import bad_request, conflict, forbidden, not_found
 from app.core.postgres import access_revision, connection_options, execute, lock_access, mark_access_change, transaction
 from app.core.repository import repository
@@ -43,6 +44,9 @@ REPORT_TABLES = {"restock_reports", "meal_reports", "inventory_checks", "invento
 PREVIEW_TTL = 45
 DISPLAY_TTL_MS = 2500
 DELIVERY_AUTH_TTL = 0.10
+MAX_SOCKET_CLIENTS = 120
+MAX_SOCKET_CLIENTS_PER_IP = 50
+MAX_CONCURRENT_SOCKET_AUTH = 4
 
 
 class PreviewCell(BaseModel):
@@ -244,32 +248,48 @@ class Reservations:
 edits = Reservations()
 
 
-def session_policies(digests: list[bytes]) -> dict[bytes, tuple[str, set[int]]]:
+@dataclass(frozen=True)
+class DeliveryPolicy:
+    role: str
+    stores: set[int]
+    expires_at: float
+
+
+def session_policies(digests: list[bytes]) -> dict[bytes, DeliveryPolicy]:
     with transaction():
         lock_access()
+        observed_at = monotonic()
         rows = execute(
             "SELECT s.digest,r.code,ARRAY(SELECT a.store_id FROM user_store_assignments a "
-            "WHERE a.user_id=u.id AND a.can_view) AS stores "
+            "WHERE a.user_id=u.id AND a.can_view) AS stores, "
+            "extract(epoch FROM (least(s.started_at+interval '30 days',s.last_activity+interval '24 hours') "
+            "- statement_timestamp())) AS seconds_remaining "
             "FROM app_sessions s JOIN app_users u ON u.id=s.user_id "
             "JOIN local_identities i ON i.id=u.id JOIN app_roles r ON r.id=u.role_id "
-            "WHERE s.digest=ANY(%s) AND s.started_at>now()-interval '30 days' "
-            "AND s.last_activity>now()-interval '24 hours' AND u.is_active AND NOT i.must_change_password "
+            "WHERE s.digest=ANY(%s) AND s.started_at>statement_timestamp()-interval '30 days' "
+            "AND s.last_activity>statement_timestamp()-interval '24 hours' AND u.is_active AND NOT i.must_change_password "
             "AND r.code IN ('admin','leader','sub_leader','viewer')",
             (digests,),
         )
-    return {row["digest"]: (row["code"], set(row["stores"])) for row in rows}
+    return {row["digest"]: DeliveryPolicy(row["code"], set(row["stores"]), observed_at + float(row["seconds_remaining"]))
+            for row in rows}
 
 
-def can_deliver(policy: tuple[str, set[int]] | None, store: int | None, *, report: bool, scoped: bool) -> bool:
-    if policy is None:
+def can_deliver(policy: DeliveryPolicy | None, store: int | None, *, report: bool, scoped: bool) -> bool:
+    if policy is None or monotonic() >= policy.expires_at:
         return False
-    role, stores = policy
-    return not scoped or role == "admin" or (not report and role == "leader") or store in stores
+    return not scoped or policy.role == "admin" or (not report and policy.role == "leader") or store in policy.stores
 
 
-def authorize_sessions(digests: list[bytes], store: int | None, *, report: bool, scoped: bool) -> set[bytes]:
-    return {digest for digest, policy in session_policies(digests).items()
-            if can_deliver(policy, store, report=report, scoped=scoped)}
+@dataclass(frozen=True)
+class DeliveryAuthorization:
+    digests: set[bytes]
+    policies: dict[bytes, DeliveryPolicy]
+    checked_at: float
+    revision: int
+
+    def is_current(self) -> bool:
+        return self.revision == access_revision() and monotonic() - self.checked_at <= DELIVERY_AUTH_TTL
 
 
 @dataclass(eq=False)
@@ -278,6 +298,15 @@ class Client:
     ip: str
     queue: asyncio.Queue = dataclass_field(default_factory=lambda: asyncio.Queue(maxsize=32))
     congested: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
+    pending_hints: set[tuple[int | None, bool]] = dataclass_field(default_factory=set)
+
+    def enqueue(self, message: dict, store: int | None, scoped: bool, valid_until: float, revision: int) -> None:
+        hint = (store, scoped) if message["type"] == "changed" else None
+        if hint is not None and hint in self.pending_hints:
+            return
+        self.queue.put_nowait((message, store, scoped, valid_until, revision))
+        if hint is not None:
+            self.pending_hints.add(hint)
 
 
 class Hub:
@@ -290,11 +319,64 @@ class Hub:
         self.loop = asyncio.get_running_loop()
         self.events = asyncio.Queue(maxsize=256)
         self.pending_hints = set()
+        self.pending_handshakes: Counter[str] = Counter()
+        self.handshake_slots = asyncio.Semaphore(MAX_CONCURRENT_SOCKET_AUTH)
+        self.delivery_refresh = asyncio.Lock()
+        self.authorization: DeliveryAuthorization | None = None
+
+    async def authorization_for(self, recipients: set[bytes]) -> DeliveryAuthorization | None:
+        # Dispatch and stale queue entries share one refresh for connected sessions.
+        # Reuse preserves the original timestamp and invalidates on access changes.
+        async with self.delivery_refresh:
+            cached = self.authorization
+            if cached is not None and recipients <= cached.digests and cached.is_current():
+                return cached
+            digests = recipients | {client.digest for group in self.clients.values() for client in group}
+            for _ in range(2):
+                revision = access_revision()
+                query = asyncio.create_task(asyncio.to_thread(session_policies, list(digests)))
+                try:
+                    policies = await asyncio.shield(query)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        await asyncio.shield(query)
+                    raise
+                checked_at = monotonic()
+                if revision == access_revision():
+                    result = DeliveryAuthorization(digests, policies, checked_at, revision)
+                    self.authorization = result
+                    return result
+            return None
+
+    def begin_handshake(self, ip: str) -> None:
+        clients = [item for group in self.clients.values() for item in group]
+        if (len(clients) + self.pending_handshakes.total() >= MAX_SOCKET_CLIENTS
+                or sum(item.ip == ip for item in clients) + self.pending_handshakes[ip] >= MAX_SOCKET_CLIENTS_PER_IP):
+            raise HTTPException(status_code=429)
+        self.pending_handshakes[ip] += 1
+
+    def end_handshake(self, ip: str) -> None:
+        self.pending_handshakes[ip] -= 1
+        if not self.pending_handshakes[ip]:
+            del self.pending_handshakes[ip]
+
+    async def authenticate_handshake(self, token: str) -> CurrentUser:
+        slots = self.handshake_slots
+        await slots.acquire()
+        work = asyncio.create_task(asyncio.to_thread(websocket_user, token))
+
+        def release_slot(task):
+            slots.release()
+            if not task.cancelled():
+                task.exception()
+
+        work.add_done_callback(release_slot)
+        return await asyncio.shield(work)
 
     def add(self, topic: str, client: Client) -> None:
         clients = [item for group in self.clients.values() for item in group]
-        if (len(clients) >= 120 or sum(item.digest == client.digest for item in clients) >= 8
-                or sum(item.ip == client.ip for item in clients) >= 50):
+        if (len(clients) >= MAX_SOCKET_CLIENTS or sum(item.digest == client.digest for item in clients) >= 8
+                or sum(item.ip == client.ip for item in clients) >= MAX_SOCKET_CLIENTS_PER_IP):
             raise HTTPException(status_code=429)
         self.clients.setdefault(topic, set()).add(client)
 
@@ -319,7 +401,8 @@ class Hub:
             events = [await self.events.get()]
             # Authenticate the recipients of one burst together. The small wait
             # absorbs simultaneous inputs without a database request per event.
-            await asyncio.sleep(0.012)
+            if self.events.empty():
+                await asyncio.sleep(0.012)
             while len(events) < 32:
                 try:
                     events.append(self.events.get_nowait())
@@ -338,21 +421,23 @@ class Hub:
                         deliveries.append((group, recipients, message, store, scoped))
             if not clients:
                 continue
-            authorization_revision = access_revision()
             try:
-                policies = await asyncio.to_thread(session_policies, list({c.digest for c in clients}))
+                authorization = await self.authorization_for({client.digest for client in clients})
             except (psycopg.Error, RuntimeError, PoolTimeout, TooManyRequests):
                 logger.warning("Realtime authorization unavailable")
                 for client in clients:
                     client.congested.set()
                 continue
-            checked_at = monotonic()
+            if authorization is None:
+                continue
             for group, recipients, message, store, scoped in deliveries:
                 for client in recipients:
-                    if not can_deliver(policies.get(client.digest), store, report=group in REPORT_TABLES, scoped=scoped):
+                    policy = authorization.policies.get(client.digest)
+                    if policy is None or not can_deliver(policy, store, report=group in REPORT_TABLES, scoped=scoped):
                         continue
                     try:
-                        client.queue.put_nowait((message, store, scoped, checked_at, authorization_revision))
+                        valid_until = min(authorization.checked_at + DELIVERY_AUTH_TTL, policy.expires_at)
+                        client.enqueue(message, store, scoped, valid_until, authorization.revision)
                     except asyncio.QueueFull:
                         client.congested.set()
 
@@ -443,7 +528,7 @@ def commit_live_field(board_key: str, payload: EditId, current_user: BusinessEdi
         else:
             query.update(values).eq("board_id", board_id).eq("id", target.record_id)
         updated = query.execute().data[0]
-        if change.resource == "m-rows":
+        if change.resource == "m-rows" and change.field == "actual_quantity":
             _inventory_replace(updated, current_user.auth_user_id)
         result["recordId"] = updated["id"]
     result["boardRevision"] = _board(board_key)["revision"]
@@ -471,18 +556,24 @@ async def receive_until_closed(websocket: WebSocket):
 async def send_events(websocket: WebSocket, client: Client, report: bool):
     while not client.congested.is_set():
         try:
-            message, store, scoped, checked_at, checked_revision = await asyncio.wait_for(client.queue.get(), timeout=10)
+            async with asyncio.timeout(10):
+                message, store, scoped, valid_until, checked_revision = await client.queue.get()
         except asyncio.TimeoutError:
-            message, store, scoped, checked_at, checked_revision = {"type": "heartbeat"}, None, False, 0, -1
+            message, store, scoped, valid_until, checked_revision = {"type": "heartbeat"}, None, False, 0, -1
+        if message["type"] == "changed":
+            client.pending_hints.discard((store, scoped))
         # Queued deliveries whose batch authorization is no longer fresh are rechecked.
-        if checked_revision != access_revision() or monotonic() - checked_at > DELIVERY_AUTH_TTL:
-            allowed = await asyncio.to_thread(authorize_sessions, [client.digest], store, report=report, scoped=scoped)
-            if client.digest not in allowed:
+        if checked_revision != access_revision() or monotonic() >= valid_until:
+            authorization = await hub.authorization_for({client.digest})
+            if authorization is None:
+                continue
+            if not can_deliver(authorization.policies.get(client.digest), store, report=report, scoped=scoped):
                 if scoped:
                     continue
                 await websocket.close(code=4401)
                 return
-        await asyncio.wait_for(websocket.send_json(message), timeout=2)
+        async with asyncio.timeout(2):
+            await websocket.send_json(message)
     await websocket.close(code=1013)
 
 
@@ -494,13 +585,22 @@ async def realtime_websocket(websocket: WebSocket, topic: str):
     if topic not in (REPORT_TABLES if report else BOARD_TABLES) or not origin_allowed(websocket.headers.get("origin")):
         await websocket.close(code=4403)
         return
+    token = websocket.cookies.get(cookie_name())
+    if token is None or not SESSION_PATTERN.fullmatch(token):
+        await websocket.close(code=4401)
+        return
+    ip = websocket.client.host if websocket.client else ""
     client = None
     accepted = False
     tasks = []
     try:
-        user = await asyncio.to_thread(websocket_user, websocket.cookies.get(cookie_name()))
-        client = Client(user.session_id, websocket.client.host if websocket.client else "")
-        hub.add(topic, client)
+        hub.begin_handshake(ip)
+        try:
+            user = await hub.authenticate_handshake(token)
+            client = Client(user.session_id, ip)
+            hub.add(topic, client)
+        finally:
+            hub.end_handshake(ip)
         await websocket.accept()
         accepted = True
         await asyncio.wait_for(websocket.send_json({"type": "ready", "epoch": edits.epoch}), timeout=2)

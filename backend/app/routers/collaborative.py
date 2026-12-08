@@ -55,6 +55,13 @@ WRITE_FIELDS: dict[str, set[str]] = {
 SOFT_DELETE_RESOURCES = {"d-rows", "md-rows", "md-columns", "mf-sections", "mf-rows", "mf-containers", "m-rows"}
 POSTGRES_INTEGER_MAX = 2_147_483_647
 BOARD_STORE_FIELDS = {"mf-sections": "store_id", "m-rows": "store_id", "md-rows": "booth"}
+REFILL_LOCK_FIELDS = {
+    "item_name": ("name", ""),
+    "max_quantity": ("max_quantity", 0),
+    "requested_quantity": ("requested_quantity", 0),
+    "note": ("note", ""),
+    "status": ("status", "pending"),
+}
 IMMUTABLE_FIELDS = {
     "d-rows": {"store_id", "scope"},
     "md-rows": {"floor_group"},
@@ -253,9 +260,14 @@ def _validate_values(resource: str, values: dict[str, Any], *, create: bool) -> 
     return values
 
 
+def _empty_unassigned_section(existing: dict) -> bool:
+    rows = repository.table("mftable_rows").select("id").eq("section_id", existing["id"]).limit(1).execute()
+    return not rows.data
+
+
 def _require_write(
     current_user: AuthenticatedUser, resource: str, values: dict, existing: dict | None = None,
-    *, cell_row: dict | None = None,
+    *, cell_row: dict | None = None, board_id: int | None = None,
 ) -> None:
     if current_user.role_code not in {"admin", "leader", "sub_leader"}:
         raise forbidden()
@@ -264,24 +276,30 @@ def _require_write(
     if resource == "md-columns" and current_user.role_code == "sub_leader":
         raise forbidden("Only admin or leader can change table structure")
     store_id = _resource_store(resource, values, existing, cell_row=cell_row)
-    store_field = BOARD_STORE_FIELDS.get(resource)
-    if existing and store_field and store_field in values and values[store_field] != existing.get(store_field):
-        original_store_id = _resource_store(resource, {}, existing)
-        if original_store_id is not None and original_store_id != store_id:
-            _require_store_edit(current_user, original_store_id)
     _require_store_edit(current_user, store_id, require_view=True)
+    store_field = BOARD_STORE_FIELDS.get(resource)
+    if (current_user.role_code == "sub_leader" and existing
+            and store_field is not None and store_field in values and values[store_field] != existing.get(store_field)):
+        original_store_id = _resource_store(resource, {}, existing)
+        assigning_empty_section = (
+            resource == "mf-sections" and original_store_id is None and _empty_unassigned_section(existing)
+        )
+        if original_store_id != store_id and not assigning_empty_section:
+            _require_store_edit(current_user, original_store_id, require_view=True)
+    if current_user.role_code == "sub_leader" and resource == "d-rows":
+        columns = [column for field, (column, default) in REFILL_LOCK_FIELDS.items()
+                   if field in values and (existing is not None or values[field] != default)]
+        if columns:
+            row_board = existing["board_id"] if existing is not None else board_id
+            scope = (existing if existing is not None else values)["scope"]
+            locked = (
+                repository.table("dtable_locks").select("column_key")
+                .eq("board_id", row_board).eq("store_id", store_id)
+                .eq("scope", scope).eq("is_locked", True).in_("column_key", columns).execute()
+            )
+            if locked.data:
+                raise forbidden("The edited column is locked")
     if current_user.role_code == "sub_leader" and existing:
-        if resource == "d-rows":
-            field_to_column = {"item_name": "name", "max_quantity": "max_quantity", "requested_quantity": "requested_quantity", "note": "note", "status": "status"}
-            columns = [field_to_column[field] for field in values if field in field_to_column]
-            if columns:
-                response = (
-                    repository.table("dtable_locks").select("column_key")
-                    .eq("board_id", existing["board_id"]).eq("store_id", existing["store_id"])
-                    .eq("scope", existing["scope"]).eq("is_locked", True).in_("column_key", columns).execute()
-                )
-                if getattr(response, "data", None):
-                    raise forbidden("The edited column is locked")
         if resource == "md-rows" and ({"booth", "custom_booth"} & set(values)):
             response = (
                 repository.table("mdtable_locks").select("id")
@@ -292,7 +310,7 @@ def _require_write(
                 raise forbidden("The booth column is locked")
         if resource == "m-rows" and existing.get("is_confirmed"):
             raise forbidden("Confirmed inventory rows cannot be edited")
-    if resource == "m-rows" and "is_confirmed" in values and values["is_confirmed"] != (existing or {}).get("is_confirmed"):
+    if resource == "m-rows" and "is_confirmed" in values and values["is_confirmed"] != (existing or {}).get("is_confirmed", False):
         if current_user.role_code not in {"admin", "leader"}:
             raise forbidden("Only admin or leader can confirm inventory")
 
@@ -380,7 +398,7 @@ def create_resource(key: str, resource: str, payload: ResourcePayload, current_u
         values.update({"board_id": board["id"], "updated_by": current_user.auth_user_id, "updated_at": _now()})
         query = repository.table(table).upsert(values, on_conflict="row_id,column_id")
     else:
-        _require_write(current_user, resource, values)
+        _require_write(current_user, resource, values, board_id=board["id"])
         values.update({"board_id": board["id"], "created_by": current_user.auth_user_id, "updated_by": current_user.auth_user_id})
         query = repository.table(table).insert(values)
     created = response_single(query.select("*").execute(), "Row could not be created")
@@ -404,6 +422,8 @@ def update_resource(key: str, resource: str, row_id: int, payload: ResourcePaylo
         _require_write(current_user, resource, values, existing, cell_row=cell_row)
     else:
         _require_write(current_user, resource, values, existing)
+    if resource == "mf-sections" and current_user.role_code == "sub_leader" and existing["store_id"] is None:
+        values["store_name"] = _row("stores", values["store_id"])["name"]
     values.update({"updated_by": current_user.auth_user_id, "updated_at": _now()})
     query = repository.table(table).update(values).eq("id", row_id)
     store_field = BOARD_STORE_FIELDS.get(resource)
@@ -411,7 +431,9 @@ def update_resource(key: str, resource: str, row_id: int, payload: ResourcePaylo
         original = existing[store_field]
         query = query.is_(store_field, "null") if original is None else query.eq(store_field, original)
     updated = response_single(query.select("*").execute(), "Row could not be updated")
-    if resource == "m-rows":
+    if resource == "m-rows" and any(
+        updated[field] != existing[field] for field in ("store_id", "product_id", "actual_quantity", "is_confirmed")
+    ):
         _inventory_replace(updated, current_user.auth_user_id)
     structural_fields = {"is_confirmed", "store_id", "booth", "container_type", "product_id"}
     if structural_fields & payload.values.keys():

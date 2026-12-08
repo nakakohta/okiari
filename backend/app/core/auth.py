@@ -41,13 +41,14 @@ def session_digest(token: str | None) -> bytes:
     return sha256(token.encode("ascii")).digest()
 
 
-def authenticate(token: str | None, *, active: bool = False) -> CurrentUser:
+def authenticate(token: str | None, *, active: bool = False, logout: bool = False) -> CurrentUser:
     digest = session_digest(token)
     session = execute(
         "SELECT user_id, must_change_password FROM app_sessions "
         "JOIN local_identities ON id = user_id WHERE digest = %s "
-        "AND started_at > now() - interval '30 days' AND last_activity > now() - interval '24 hours'",
-        (digest,),
+        "AND started_at > now() - interval '30 days' AND last_activity > now() - interval '24 hours' "
+        "AND (%s OR NOT must_change_password OR password_reset_expires_at > clock_timestamp())",
+        (digest, logout),
     )
     if not session:
         raise unauthorized()
@@ -76,7 +77,7 @@ def get_current_user(request: Request) -> CurrentUser:
         path.startswith(("/users", "/roles")) or path in {"/auth/logout", "/auth/password"}
     )
     lock_access(exclusive=changes_permissions)
-    user = authenticate(token, active=write and not path.endswith("/live/preview"))
+    user = authenticate(token, active=write and not path.endswith("/live/preview"), logout=path == "/auth/logout")
     if user.must_change_password and path not in {"/me", "/auth/me", "/auth/password", "/auth/logout"}:
         raise forbidden("Change password before continuing")
     board_key = request.path_params.get("key") or request.path_params.get("board_key")

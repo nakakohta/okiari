@@ -19,7 +19,8 @@ class AuthVerificationTests(unittest.TestCase):
         query, values = execute.call_args.args
         self.assertIn("30 days", query)
         self.assertIn("24 hours", query)
-        self.assertEqual(values, (session_digest(self.token),))
+        self.assertIn("password_reset_expires_at", query)
+        self.assertEqual(values, (session_digest(self.token), False))
 
     def test_invalid_cookie_is_rejected(self):
         for token in (None, "short", "x" * 42 + "%"):

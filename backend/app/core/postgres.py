@@ -1,9 +1,11 @@
 """Connection pooling and transaction boundaries for synchronous repositories."""
 
-import os
+import asyncio
 from collections.abc import Iterator
+from concurrent.futures import Executor
 from contextlib import contextmanager
 from contextvars import ContextVar
+import os
 from pathlib import Path
 from threading import Lock
 
@@ -25,6 +27,7 @@ _access_revision_lock = Lock()
 class Transaction:
     def __init__(self) -> None:
         self._conn: Connection | None = None
+        self._changes_access = False
 
     def connection(self) -> Connection:
         if self._conn is None:
@@ -38,11 +41,22 @@ class Transaction:
             return
         try:
             if commit:
+                if self._changes_access:
+                    mark_access_change()
                 self._conn.commit()
             else:
                 self._conn.rollback()
         finally:
             pool.putconn(self._conn)
+
+    async def finish_request(self, commit: bool, executor: Executor | None) -> None:
+        if self._conn is not None:
+            completion = asyncio.get_running_loop().run_in_executor(executor, self.finish, commit)
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                await asyncio.shield(completion)
+                raise
 
 
 transaction_state: ContextVar[Transaction | None] = ContextVar("transaction_state", default=None)
@@ -102,8 +116,9 @@ def execute(query, params=()) -> list[dict]:
 def lock_access(*, exclusive: bool = False) -> None:
     # Permissions/session changes and authorized operations use the same lock order.
     if exclusive:
-        execute("SELECT pg_advisory_xact_lock(8127, 0)")
-        mark_access_change()
+        with transaction():
+            execute("SELECT pg_advisory_xact_lock(8127, 0)")
+            transaction_state.get()._changes_access = True
     else:
         execute("SELECT pg_advisory_xact_lock_shared(8127, 0)")
 

@@ -13,8 +13,8 @@ from app.core.db import (
     require_user_profile,
     response_single,
 )
-from app.core.errors import conflict, forbidden
-from app.schemas.common import UserRead
+from app.core.errors import conflict, forbidden, not_found
+from app.schemas.common import UserRead, UserSummary
 from app.schemas.users import AdminPasswordReset, UserCreate, UserRoleUpdate, UserStatusUpdate, UserUpdate
 from app.core.repository import repository
 from app.core.postgres import execute
@@ -78,12 +78,17 @@ def read_users(_: AdminUser) -> list[dict]:
     )
 
 
-@router.get("/{user_id}", response_model=UserRead)
+@router.get("/{user_id}", response_model=UserRead | UserSummary)
 def read_user(user_id: UUID, current_user: AuthenticatedUser) -> dict:
     user_id_str = str(user_id)
-    if current_user.role_code not in {"admin", "leader"} and current_user.auth_user_id != user_id_str:
+    if current_user.role_code == "admin" or current_user.auth_user_id == user_id_str:
+        return require_user_profile(user_id_str)
+    if current_user.role_code != "leader":
         raise forbidden()
-    return require_user_profile(user_id_str)
+    summary = repository.table("app_users").select("id,display_name").eq("id", user_id_str).maybe_single().execute().data
+    if summary is None:
+        raise not_found("User not found")
+    return summary
 
 
 @router.post("", response_model=UserRead, status_code=201)

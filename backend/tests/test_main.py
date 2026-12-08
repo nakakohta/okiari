@@ -1,11 +1,16 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import os
+from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+import httpx
 from psycopg_pool import PoolTimeout
 
 from app.core.origin import allowed_origins, origin_allowed, validate_origins
+from app.core.postgres import Transaction
 from app.main import app, database_error
 
 
@@ -51,3 +56,34 @@ class ProductionSurfaceTests(unittest.TestCase):
                                         json={"email": "x@example.org", "password": "private" * 100})
         self.assertEqual(response.status_code, 422)
         self.assertNotIn("privateprivate", response.text)
+
+
+class TransactionCompletionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requests_return_connections_while_default_workers_are_busy(self):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        unblock = Event()
+        worker_started = asyncio.Event()
+
+        def occupy_default_worker():
+            loop.call_soon_threadsafe(worker_started.set)
+            unblock.wait()
+
+        blocker = loop.run_in_executor(None, occupy_default_worker)
+        try:
+            await asyncio.wait_for(worker_started.wait(), timeout=3)
+            tx = Transaction()
+            pool = MagicMock()
+            with ThreadPoolExecutor(max_workers=1) as finisher, patch("app.core.postgres.pool", pool):
+                conn = tx.connection()
+                with patch.object(app.state, "transaction_finisher", finisher, create=True), patch(
+                    "app.main.Transaction", return_value=tx,
+                ):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                        response = await asyncio.wait_for(client.get("/health"), timeout=3)
+                self.assertEqual(response.status_code, 200)
+                conn.commit.assert_called_once_with()
+                pool.putconn.assert_called_once_with(conn)
+        finally:
+            unblock.set()
+            await blocker

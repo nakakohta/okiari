@@ -1,5 +1,6 @@
-from contextlib import asynccontextmanager
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import logging
 from threading import Event
 from itertools import count
@@ -45,6 +46,10 @@ async def maintenance():
 @asynccontextmanager
 async def lifespan(app):
     validate_origins()
+    # Finishing a request returns its connection. Separate these workers from
+    # background DB work that can already be waiting for those connections.
+    finisher = ThreadPoolExecutor(max_workers=4, thread_name_prefix="db-finish")
+    app.state.transaction_finisher = finisher
     stop = Event()
     tasks = []
     try:
@@ -58,10 +63,14 @@ async def lifespan(app):
         for task in tasks:
             task.cancel()
         stop.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if "listener" in locals():
-            await listener
-        await asyncio.to_thread(close_pool)
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if "listener" in locals():
+                await listener
+        finally:
+            finisher.shutdown()
+            del app.state.transaction_finisher
+            await asyncio.to_thread(close_pool)
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -98,7 +107,7 @@ async def protect_and_transact(request: Request, call_next):
             response = database_error(exc)
         finally:
             try:
-                await asyncio.to_thread(state.finish, commit)
+                await state.finish_request(commit, getattr(request.app.state, "transaction_finisher", None))
             except (psycopg.Error, PoolTimeout, TooManyRequests) as exc:
                 response = database_error(exc)
             finally:

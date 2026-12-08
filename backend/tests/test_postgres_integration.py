@@ -190,6 +190,89 @@ class PostgresIntegration(unittest.TestCase):
         self.assertEqual(changed.status_code, 204, changed.text)
         self.assertFalse(reset.get("/auth/me").json()["must_change_password"])
 
+    def test_an_expired_reset_session_can_only_log_out(self):
+        email, user_id = self.add_user("viewer")
+        self.assertEqual(self.a.post(f"/users/{user_id}/password-reset", json={"password": PASSWORD}).status_code, 204)
+        reset = self.session(email)
+        self.assertTrue(reset.get("/auth/me").json()["must_change_password"])
+        with self.owner() as conn:
+            conn.execute("UPDATE local_identities SET password_reset_expires_at = now() - interval '1 second' WHERE id=%s",
+                         (user_id,))
+        self.assertEqual(reset.get("/auth/me").status_code, 401)
+        self.assertEqual(reset.post("/auth/password", json={
+            "current_password": PASSWORD, "new_password": "AnotherSyntheticPassword2026!",
+        }).status_code, 401)
+        self.assertEqual(reset.post("/auth/logout").status_code, 204)
+
+    def test_only_self_and_admin_receive_private_user_details(self):
+        leader_email, leader_id = self.add_user("leader")
+        leader = self.session(leader_email)
+        admin = self.a.get("/auth/me").json()["user"]
+        public = leader.get(f"/users/{admin['id']}")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(public.json(), {"id": admin["id"], "display_name": admin["display_name"]})
+        self.assertEqual(leader.get(f"/users/{leader_id}").json()["email"], leader_email)
+        self.assertEqual(self.a.get(f"/users/{leader_id}").json()["email"], leader_email)
+
+    def test_unassigned_sections_and_store_transfers_require_source_visibility(self):
+        email, user_id = self.add_user("sub_leader")
+        assigned = self.row["store_id"]
+        with self.owner() as conn:
+            other = conn.execute("INSERT INTO stores(name) VALUES (%s) RETURNING id", (f"Source {uuid4()}",)).fetchone()[0]
+            conn.execute("INSERT INTO user_store_assignments(user_id,store_id,can_view,can_edit) "
+                         "VALUES (%s,%s,true,true),(%s,%s,false,true)", (user_id, assigned, user_id, other))
+        editor = self.session(email)
+        sections = "/boards/meal-food/mf-sections"
+        empty = self.a.post(sections, json={"values": {"store_id": None}})
+        self.assertEqual(empty.status_code, 201)
+        populated = self.a.post(sections, json={"values": {"store_id": None}})
+        self.assertEqual(populated.status_code, 201)
+        child = self.a.post("/boards/meal-food/mf-rows", json={"values": {
+            "section_id": populated.json()["id"], "item_name": "Synthetic row",
+        }})
+        self.assertEqual(child.status_code, 201)
+        edit_only = self.a.post(sections, json={"values": {"store_id": other}})
+        self.assertEqual(edit_only.status_code, 201)
+        assignment = {"values": {"store_id": assigned}}
+        self.assertEqual(editor.patch(f"{sections}/{empty.json()['id']}", json=assignment).status_code, 200)
+        for section in (populated, edit_only):
+            with self.subTest(section=section.json()["id"]):
+                self.assertEqual(editor.patch(f"{sections}/{section.json()['id']}", json=assignment).status_code, 403)
+
+    def test_locked_refill_column_accepts_the_normal_initial_value_on_create(self):
+        email, user_id = self.add_user("sub_leader")
+        store_id = self.row["store_id"]
+        with self.owner() as conn:
+            conn.execute("INSERT INTO user_store_assignments(user_id,store_id,can_view,can_edit) VALUES (%s,%s,true,true)",
+                         (user_id, store_id))
+        editor = self.session(email)
+        lock = {"store_id": store_id, "scope": "drink", "column_key": "requested_quantity", "is_locked": True}
+        self.assertEqual(self.a.put("/boards/drink-refill/lock", json=lock).status_code, 200)
+        try:
+            path = "/boards/drink-refill/d-rows"
+            values = {"store_id": store_id, "scope": "drink", "requested_quantity": 0}
+            self.assertEqual(editor.post(path, json={"values": values}).status_code, 201)
+            self.assertEqual(editor.post(path, json={"values": values | {"requested_quantity": 5}}).status_code, 403)
+        finally:
+            self.assertEqual(self.a.put("/boards/drink-refill/lock", json=lock | {"is_locked": False}).status_code, 200)
+
+    def test_inventory_history_note_leaves_the_current_balance(self):
+        store_id = self.row["store_id"]
+        with self.owner() as conn:
+            product_id = conn.execute(
+                "SELECT id FROM products WHERE category='inventory' ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+        path = "/inventory-checks"
+        base = {"store_id": store_id, "product_id": product_id, "is_confirmed": True}
+        earlier = self.a.post(path, json=base | {"check_date": "2026-01-01", "actual_quantity": 3})
+        later = self.a.post(path, json=base | {"check_date": "2026-01-02", "actual_quantity": 9})
+        self.assertEqual((earlier.status_code, later.status_code), (201, 201))
+        self.assertEqual(self.a.patch(f"{path}/{earlier.json()['id']}", json={"note": "Updated note"}).status_code, 200)
+        with self.owner() as conn:
+            result = conn.execute("SELECT quantity FROM inventories WHERE store_id=%s AND product_id=%s",
+                                  (store_id, product_id)).fetchone()[0]
+        self.assertEqual(result, 9)
+
     def test_operator_can_recover_an_active_account_without_browser_credentials(self):
         from app.manage import operator_reset_password
 
