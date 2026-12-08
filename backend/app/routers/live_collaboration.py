@@ -63,6 +63,7 @@ class LiveFieldPreview(EditId):
     field: str = Field(max_length=32)
     value: str | StrictInt | None
     epoch: int = Field(strict=True, gt=0)
+    baseRevision: int | None = Field(default=None, strict=True, ge=0, lt=2**63)
     relations: PreviewCell | None = None
 
 
@@ -388,10 +389,16 @@ hub = Hub()
 @router.post("/boards/{board_key}/live/preview")
 def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: BusinessEditorUser) -> dict:
     edits.limit(current_user.session_id)
-    target = resolve(board_key, current_user, payload, _canonical_value(payload.field, payload.value))
+    board_id = None
+    if payload.baseRevision is not None:
+        board = _board(board_key)
+        if payload.baseRevision != board["revision"]:
+            raise conflict("The board changed while disconnected. Start a new edit.")
+        board_id = board["id"]
+    target = resolve(board_key, current_user, payload, _canonical_value(payload.field, payload.value), board_id=board_id)
     reservation, fresh = edits.accept(current_user, payload, target, generation(target))
     if fresh:
-        event = payload.model_dump(mode="json", exclude={"epoch", "relations"})
+        event = payload.model_dump(mode="json", exclude={"epoch", "relations", "baseRevision"})
         if payload.resource == "md-cells":
             event["relations"] = target.search
         event.update(type="field_changed", revision=reservation.order, ttl=DISPLAY_TTL_MS)
@@ -401,7 +408,8 @@ def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: 
 
 @router.post("/boards/{board_key}/live/commit")
 def commit_live_field(board_key: str, payload: EditId, current_user: BusinessEditorUser) -> dict:
-    board_id = _board(board_key)["id"]
+    board = _board(board_key)
+    board_id = board["id"]
     identity = (current_user.session_id, payload.clientId, payload.clientSeq)
     receipt = execute(
         "SELECT result FROM board_edit_receipts WHERE session_id=%s AND client_id=%s AND client_seq=%s AND board_id=%s",
@@ -414,6 +422,8 @@ def commit_live_field(board_key: str, payload: EditId, current_user: BusinessEdi
     if edit.target.board_id != board_id:
         raise conflict("Edit does not match this board")
     change = edit.payload
+    if change.baseRevision is not None and change.baseRevision != board["revision"]:
+        raise conflict("The board changed while disconnected. Start a new edit.")
     value = _canonical_value(change.field, change.value)
     target = resolve(board_key, current_user, change, value, board_id=board_id)
     if target.field_key != edit.target.field_key or generation(target) != edit.generation:

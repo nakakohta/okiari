@@ -107,6 +107,26 @@ class PostgresIntegration(unittest.TestCase):
         finally:
             self.a.delete(f"/boards/drink-refill/d-rows/{created.json()['id']}")
 
+    def test_reconnected_draft_cannot_overwrite_a_changed_board(self):
+        with self.a.websocket_connect("/ws/boards/drink-refill") as socket:
+            epoch = socket.receive_json()["epoch"]
+            current = self.a.get("/boards/drink-refill").json()["board"]["revision"]
+            safe, _ = self.preview(self.a, epoch, "offline draft", baseRevision=current)
+            confirmed = self.commit(self.a, safe)
+            self.assertTrue(confirmed["applied"])
+            self.assertEqual(self.commit(self.a, safe), confirmed)
+            stale = self.a.post(self.path + "/preview", json={
+                "clientId": self.client_id, "clientSeq": 10, "epoch": epoch,
+                "resource": "d-rows", "recordId": self.row["id"], "field": "note", "value": "stale",
+                "baseRevision": current,
+            })
+            self.assertEqual(stale.status_code, 409)
+            delayed, _ = self.preview(self.a, epoch, "delayed", baseRevision=confirmed["boardRevision"])
+            other, _ = self.preview(self.b, epoch, "other device")
+            self.assertTrue(self.commit(self.b, other)["applied"])
+            self.commit(self.a, delayed, expected=409)
+            self.assertEqual(self.board_row()["note"], "other device")
+
     def test_assignments_filter_all_board_data_and_viewer_cannot_write(self):
         email, user_id = self.add_user("viewer")
         viewer = self.session(email)

@@ -19,6 +19,7 @@ export interface LiveFieldChange {
   value: unknown
   revision: number
   epoch?: number
+  baseRevision?: number
   ttl?: number
   clientId: string
   clientSeq: number
@@ -96,7 +97,7 @@ function editorId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> | void) {
+export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> | void, boardRevision: () => number | undefined) {
   const clientId = editorId()
   const lastChange = shallowRef<LiveFieldChange | null>(null)
   const handlers = new Set<FieldHandler>()
@@ -142,13 +143,17 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     return remote.change
   }
 
+  function restoreCommitted(change: LiveFieldChange) {
+    for (const handler of handlers) handler(change, true)
+  }
+
   function expireRemotePreview(key: string) {
     const change = removeRemotePreview(key)
     if (!change || pending.has(key) || composing.has(key)) return
     values.delete(key)
     // A snapshot can reuse an unchanged record. Notify the table even when
     // its committed props keep the same identity after the next refresh.
-    for (const handler of handlers) handler(change, true)
+    restoreCommitted(change)
     refreshSoon()
   }
 
@@ -205,6 +210,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
 
   async function persist(key: string, edit: PendingEdit) {
     if (saving.has(key) || pending.get(key) !== edit || composing.has(key)) return
+    if (!edit.change.epoch && !ready && !disposed) return
     saving.add(key)
     const { change } = edit
     const value = numericFields.has(change.field) ? normalizePostgresInteger(change.value) : change.value
@@ -218,6 +224,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       const canonical = committed.get(key)
       if (!result.applied || (canonical && canonical.revision >= result.boardRevision)) {
         if (canonical) apply({ ...change, value: canonical.value }, key)
+        else restoreCommitted(change)
         values.delete(key)
         refreshSoon()
       } else if (value !== change.value) {
@@ -232,6 +239,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
         } else {
           cancelMatching(candidate => candidate === key)
           if (!disposed) {
+            restoreCommitted(change)
             window.dispatchEvent(new CustomEvent('okiari-save-failed'))
             refreshSoon()
           }
@@ -275,6 +283,7 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
         value,
         revision: 0,
         epoch,
+        ...(!epoch ? { baseRevision: boardRevision() } : {}),
         clientId,
         clientSeq: sequence,
         ...(relations ? { relations } : {}),
@@ -369,7 +378,20 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     epoch = nextEpoch
     if (!ready) {
       for (const key of remotePreviews.keys()) expireRemotePreview(key)
-    } else sendPreviews()
+    } else {
+      // Reconnect with the revision visible when the input was made. The
+      // server checks it again at commit so an offline draft cannot overwrite
+      // work saved during the disconnect or between preview and commit.
+      for (const change of queued.values()) {
+        if (!change.epoch && change.baseRevision !== undefined) change.epoch = nextEpoch
+      }
+      sendPreviews()
+      for (const [key, edit] of pending) {
+        if (edit.change.baseRevision === undefined && edit.change.epoch) continue
+        clearTimeout(edit.timer)
+        void persist(key, edit)
+      }
+    }
   })
   onUnmounted(() => {
     disposed = true

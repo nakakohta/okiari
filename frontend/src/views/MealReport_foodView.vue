@@ -65,7 +65,7 @@ async function drop(targetId: number) {
   try { await boardService.reorder('meal-food', 'mf-sections', ordered.map((section) => section.id)); await load(true) }
   catch { errorMessage.value = '売店の並び順を保存できませんでした。' }
 }
-const live = provideLiveBoard('meal-food', () => load(true))
+const live = provideLiveBoard('meal-food', () => load(true), () => data.value?.board.revision)
 const { realtimeState, acceptSnapshot, acceptCreated, snapshotVersion } = useRealtimeBoard('meal-food', data, live.reconcile)
 onMounted(load)
 </script>

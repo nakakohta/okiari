@@ -36,7 +36,7 @@ function canEditBooth(name: string) {
   const store = stores.value.find((item) => item.name === name)
   return Boolean(store && auth.canEditStore(store.id))
 }
-const live = provideLiveBoard('meal-drink', () => load(true))
+const live = provideLiveBoard('meal-drink', () => load(true), () => data.value?.board.revision)
 const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('meal-drink', data, live.reconcile)
 onMounted(load)
 </script>

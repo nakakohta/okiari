@@ -170,10 +170,10 @@ async function clients(service) {
     const { provideLiveBoard } = load('src/composables/useLiveBoard.ts', {
       vue, axios: { isAxiosError: () => false }, '@/lib/services': { boardService },
       './useBoardChannels': { useBoardChannels(_board, _event, receive, connection) {
-        mounted.push(() => { channels.push({ handler: receive }); connection('connected', 1) })
+        mounted.push(() => { channels.push({ handler: receive, connection }); connection('connected', 1) })
       } },
     }, globals)
-    const context = provideLiveBoard('drink-refill', () => {})
+    const context = provideLiveBoard('drink-refill', () => {}, () => 18)
     await Promise.all(mounted.map(fn => fn()))
     return context
   }
@@ -213,6 +213,27 @@ test('IME previews reflect before Enter; only committed text is saved', async ()
   assert.equal(right.getValue('d-rows', 12, 'item_name'), 'お茶')
   await tick(); assert.equal(writes.length, 1)
   assert.equal(writes[0][3].item_name, 'お茶')
+})
+
+test('an edit made while reconnecting waits for a new epoch and keeps its original base revision', async () => {
+  const previews = []
+  const writes = []
+  const { left, channels, tick } = await clients({
+    preview: async (_board, payload) => previews.push(payload),
+    update: async (...args) => writes.push(args),
+  })
+  channels[0].connection('error')
+  left.edit('d-rows', 12, 'note', 'offline draft')
+  await tick(300)
+  assert.equal(left.getValue('d-rows', 12, 'note'), 'offline draft')
+  assert.equal(previews.length, 0)
+  assert.equal(writes.length, 0)
+  channels[0].connection('connected', 2)
+  await tick()
+  assert.equal(previews.length, 1)
+  assert.equal(previews[0].epoch, 2)
+  assert.equal(previews[0].baseRevision, 18)
+  assert.equal(writes.length, 1)
 })
 test('rapid typing is coalesced and the final backspace reaches the other user', async () => {
   const { left, right, tick } = await clients({ update: async () => {} })
