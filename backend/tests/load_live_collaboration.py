@@ -2,7 +2,8 @@
 
 import argparse
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import math
@@ -26,6 +27,15 @@ COOKIE = "__Host-okiari_session"
 DRINK = "drink-refill"
 INV = "inventory"
 PREVIEW_OBSERVATION_SECONDS = 2
+MEASUREMENT_NAMES = ("initial_api", "preview_peer", "commit", "changed_hint")
+
+
+@dataclass
+class Observation:
+    peer: int
+    start: float
+    received: bool = False
+    old_window_closed: bool = False
 
 
 def provision(path, total):
@@ -82,12 +92,18 @@ async def run(opts):
     tls = ssl.create_default_context(cafile=str(opts.ca))
     ws_origin = opts.url.replace("https://", "wss://", 1)
     counts = Counter()
-    measurements = {name: [] for name in ("initial_api", "preview_peer", "commit", "changed_hint")}
+    measurements = {name: [] for name in MEASUREMENT_NAMES}
+    periods = defaultdict(lambda: defaultdict(list))
     hint_observed = {}
     waiting = {}
     latest = {}
     started = 0.0
     barrier = asyncio.Barrier(opts.clients)
+
+    def measure(name, start, seconds):
+        measurements[name].append(seconds)
+        if opts.timeline and started:
+            periods[int(max(0, start - started) // 30) * 30][name].append(seconds)
 
     async def receiver(socket, client_index, board):
         try:
@@ -96,8 +112,13 @@ async def run(opts):
                 if event["type"] == "field_changed":
                     key = (event["clientId"], event["clientSeq"])
                     expected = waiting.get(key)
-                    if expected and expected[0] == client_index:
-                        measurements["preview_peer"].append(perf_counter() - expected[1])
+                    if expected and expected.peer == client_index:
+                        elapsed = perf_counter() - expected.start
+                        if elapsed <= PREVIEW_OBSERVATION_SECONDS:
+                            expected.received = True
+                            measure("preview_peer", expected.start, elapsed)
+                            if expected.old_window_closed:
+                                counts["preview_after_previous_window"] += 1
                         waiting.pop(key, None)
                 elif event["type"] == "changed":
                     hint_observed[(board, client_index)] = perf_counter()
@@ -141,7 +162,8 @@ async def run(opts):
                     value = (index * 10_000 + sequence) if field != "note" else f"load-{index}-{sequence}"
                     key = (own, sequence)
                     identity = {"clientId": own, "clientSeq": sequence}
-                    waiting[key] = (peer, perf_counter())
+                    observation = Observation(peer, perf_counter())
+                    waiting[key] = observation
                     asyncio.get_running_loop().call_later(PREVIEW_OBSERVATION_SECONDS, waiting.pop, key, None)
                     try:
                         response = await api.post(f"/api/boards/{board}/live/preview", json={
@@ -149,12 +171,13 @@ async def run(opts):
                             "value": value, "epoch": epoch,
                         })
                         response.raise_for_status()
+                        counts["preview_accepted"] += 1
                         await asyncio.sleep(.15)
                         timestamp = perf_counter()
                         result = await api.post(f"/api/boards/{board}/live/commit", json=identity)
                         result.raise_for_status()
                         returned = result.json()
-                        measurements["commit"].append(perf_counter() - timestamp + .15)
+                        measure("commit", timestamp - .15, perf_counter() - timestamp + .15)
                         counts["applied" if returned["applied"] else "conflict"] += 1
                         subject = (board, record, field)
                         if returned["applied"] and returned["revision"] > latest.get(subject, (0, None))[0]:
@@ -163,17 +186,23 @@ async def run(opts):
                             for _ in range(12):
                                 observed_hint = hint_observed.get((board, peer), 0)
                                 if observed_hint >= timestamp:
-                                    measurements["changed_hint"].append(observed_hint - timestamp)
+                                    measure("changed_hint", timestamp, observed_hint - timestamp)
                                     break
                                 await asyncio.sleep(.05)
                     except httpx.HTTPError as exc:
                         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "transport"
                         counts[f"error_{status}"] += 1
+                    finally:
+                        observation.old_window_closed = True
+                        if observation.received:
+                            counts["preview_within_previous_window"] += 1
                     await asyncio.sleep(opts.interval)
                 await asyncio.sleep(PREVIEW_OBSERVATION_SECONDS)
             finally:
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                outcome, = await asyncio.gather(task, return_exceptions=True)
+                if isinstance(outcome, Exception):
+                    counts["receiver_error"] += 1
 
     await asyncio.gather(*(editor(index, token) for index, token in enumerate(fixtures["tokens"][:opts.clients])))
     async with httpx.AsyncClient(base_url=opts.url, verify=tls,
@@ -186,11 +215,15 @@ async def run(opts):
             counts["unexpected_final_values"] += sum(
                 rows[record][field] != value for (key, record, field), (_, value) in latest.items() if key == board
             )
+    if opts.timeline:
+        with opts.timeline.open("w", encoding="utf-8") as timeline:
+            for offset, series in sorted(periods.items()):
+                timeline.write(json.dumps({"from_second": offset, **{name: stats(data) for name, data in series.items()}}) + "\n")
     print(json.dumps({"clients": opts.clients, "seconds": opts.duration, "interval_seconds": opts.interval,
                       "preview_observation_seconds": PREVIEW_OBSERVATION_SECONDS,
                       "counts": counts, **{key: stats(values) for key, values in measurements.items()}}, indent=2))
     achieved = counts["applied"] + counts["conflict"]
-    if (achieved < 0.99 * counts["attempted"] or counts["unexpected_final_values"] or
+    if (achieved < 0.99 * counts["attempted"] or counts["unexpected_final_values"] or counts["receiver_error"] or
             len(measurements["preview_peer"]) < 0.99 * achieved or
             stats(measurements["preview_peer"]).get("p95_ms", math.inf) > 300 or
             stats(measurements["commit"]).get("p95_ms", math.inf) > 2000):
@@ -211,6 +244,7 @@ def main():
     probe.add_argument("--clients", type=int, required=True, choices=[30, 50])
     probe.add_argument("--duration", type=int, default=1800)
     probe.add_argument("--interval", type=float, default=1.1)
+    probe.add_argument("--timeline", type=Path, help="Write 30-second response summaries as JSON Lines")
     opts = parser.parse_args()
     if opts.command == "provision":
         provision(opts.fixtures, opts.clients)

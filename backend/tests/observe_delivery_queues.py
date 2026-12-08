@@ -1,0 +1,88 @@
+"""Uvicorn entry point for the isolated load test. No HTTP instrumentation routes."""
+
+import asyncio
+from collections import Counter
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
+import json
+from threading import Lock
+from time import monotonic
+
+from app.core import postgres
+from app.main import app
+from app.routers.live_collaboration import hub
+
+
+@asynccontextmanager
+async def observed_lifespan(app):
+    start, add, submit = hub.start, hub.add, hub.submit
+    counters = Counter()
+    incoming = Counter()
+    peak = Counter()
+    incoming_lock = Lock()
+
+    def observe(queue, name, message_index):
+        put = queue.put_nowait
+
+        def observed_put(item):
+            kind = item[message_index]["type"]
+            try:
+                put(item)
+            except asyncio.QueueFull:
+                counters[f"{name}_full"] += 1
+                raise
+            counters[f"{name}_{kind}"] += 1
+            peak[name] = max(peak[name], queue.qsize())
+
+        queue.put_nowait = observed_put
+
+    def observed_start():
+        start()
+        observe(hub.events, "hub", 1)
+
+    def observed_add(topic, client):
+        add(topic, client)
+        observe(client.queue, "client", 0)
+
+    def observed_submit(topic, message, store=None, *, scoped=False):
+        with incoming_lock:
+            incoming[message["type"]] += 1
+        submit(topic, message, store, scoped=scoped)
+
+    async def sample():
+        while True:
+            due = monotonic() + 10
+            await asyncio.sleep(10)
+            clients = [client for group in hub.clients.values() for client in group]
+            with incoming_lock:
+                submitted = dict(incoming)
+            print("DELIVERY_SAMPLE " + json.dumps({
+                "utc": datetime.now(timezone.utc).isoformat(),
+                "clients": len(clients),
+                "hub_depth": hub.events.qsize(),
+                "client_depth_max": max((client.queue.qsize() for client in clients), default=0),
+                "hub_peak_10s": peak["hub"],
+                "client_peak_10s": peak["client"],
+                "timer_lag_ms": round(max(0, monotonic() - due) * 1000, 2),
+                "submitted_total": submitted,
+                "queue_total": dict(counters),
+                "pool": postgres.pool.get_stats(),
+            }), flush=True)
+            peak.clear()
+
+    hub.start, hub.add, hub.submit = observed_start, observed_add, observed_submit
+    try:
+        async with original_lifespan(app):
+            sampler = asyncio.create_task(sample())
+            try:
+                yield
+            finally:
+                sampler.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sampler
+    finally:
+        hub.start, hub.add, hub.submit = start, add, submit
+
+
+original_lifespan = app.router.lifespan_context
+app.router.lifespan_context = observed_lifespan

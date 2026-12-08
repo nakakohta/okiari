@@ -1,0 +1,111 @@
+{
+  "clients": 30,
+  "seconds": 1800,
+  "interval_seconds": 1.1,
+  "preview_observation_seconds": 2,
+  "counts": {
+    "attempted": 40018,
+    "preview_accepted": 40018,
+    "applied": 39336,
+    "preview_within_previous_window": 40018,
+    "conflict": 682,
+    "field_comparisons": 26,
+    "unexpected_final_values": 0
+  },
+  "initial_api": {
+    "n": 30,
+    "p50_ms": 531.71,
+    "p95_ms": 557.9,
+    "p99_ms": 558.84
+  },
+  "preview_peer": {
+    "n": 40018,
+    "p50_ms": 33.41,
+    "p95_ms": 72.18,
+    "p99_ms": 108.69
+  },
+  "commit": {
+    "n": 40018,
+    "p50_ms": 175.28,
+    "p95_ms": 221.21,
+    "p99_ms": 256.63
+  },
+  "changed_hint": {
+    "n": 39336,
+    "p50_ms": 35.07,
+    "p95_ms": 80.41,
+    "p99_ms": 109.17
+  },
+  "measurement": {
+    "baseline": "dba04d3c30534758f630078144b390a05401d217",
+    "docker_limits": "4 vCPU / 3 GiB for running services",
+    "concurrent_load_tests": 0,
+    "sampling": {
+      "host_db_samples": 102,
+      "delivery_samples": 182,
+      "latency_buckets_30s": 61,
+      "first_resource_utc": "2026-12-08T03:03:03.1661939Z",
+      "last_resource_utc": "2026-12-08T03:33:09.7999795Z"
+    },
+    "high_water": {
+      "host_cpu_pct": 52,
+      "services": {
+        "db": {
+          "cpu_pct": 27.42,
+          "memory_mib": 113.2
+        },
+        "backend": {
+          "cpu_pct": 69.7,
+          "memory_mib": 58.57
+        },
+        "frontend": {
+          "cpu_pct": 7.37,
+          "memory_mib": 4.918
+        },
+        "caddy": {
+          "cpu_pct": 10.56,
+          "memory_mib": 60.0
+        }
+      },
+      "db_connections": 14,
+      "db_active": 6,
+      "db_sessions_waiting_on_locks": 5,
+      "db_ungranted_locks": 6,
+      "db_deadlocks": 0,
+      "hub_queue": 16,
+      "client_queue": 15,
+      "pool_requests_waiting": 0,
+      "loop_lag_ms": 11.36
+    },
+    "submitted": {
+      "changed": 39337,
+      "field_changed": 40018
+    },
+    "queued": {
+      "hub_changed": 30543,
+      "hub_field_changed": 40018,
+      "client_field_changed": 667200,
+      "client_changed": 500390
+    },
+    "pool_totals": {
+      "connections_num": 12,
+      "connections_ms": 194,
+      "requests_num": 123371,
+      "requests_queued": 162,
+      "requests_wait_ms": 3351,
+      "pool_min": 1,
+      "pool_max": 12,
+      "pool_size": 12,
+      "pool_available": 12,
+      "requests_waiting": 0
+    },
+    "log_counts": {
+      "accepted_websocket": 30
+    },
+    "prior_icu_log_available": true,
+    "prior_icu_log_counts": {
+      "websocket_accepted": 30,
+      "successful_edit_http": 64676
+    }
+  }
+}

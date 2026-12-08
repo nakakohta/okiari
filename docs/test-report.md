@@ -37,6 +37,7 @@
 | [30人・最終コード75秒](evidence/load-reconnect-30.json) | 1,435 | 1,435 | 334.11 ms | 473.94 ms | 0 |
 | [30人・単独3分](evidence/load-quiet-30.json) | 3,906 | 3,906 | 123.96 ms | 265.00 ms | 0 |
 | [30人・単独90秒、観測窓2秒](evidence/load-observed-30.json) | 2,001 | 2,001 | 67.58 ms | 214.91 ms | 0 |
+| [30人・単独30分、観測窓2秒](evidence/sustained-30-summary.json) | 40,018 | 40,018 | 72.18 ms | 221.21 ms | 0 |
 | [50人・初回2分](evidence/load-first-50.json) | 3,349 | 3,115 | 1,063.33 ms | 699.40 ms | 0 |
 | [50人・中間2分](evidence/load-intermediate-50.json) | 2,825 | 2,234 | 1,683.00 ms | 974.68 ms | 0 |
 | [50人・OS更新後2分](evidence/load-patched-50.json) | 2,334 | 2,210 | 1,582.60 ms | 1,283.98 ms | 0 |
@@ -44,9 +45,9 @@
 | [50人・最終コード2分](evidence/load-reconnect-50.json) | 3,031 | 2,316 | 618.03 ms | 712.93 ms | 0 |
 | [50人・単独90秒、観測窓2秒](evidence/load-observed-50.json) | 3,301 | 3,301 | 110.54 ms | 266.14 ms | 0 |
 
-配信直前に利用者ごとに問い合わせる二重の認可を、受信候補のまとめ照会に変更しました。`1d647a0` 以降は12msの待機で最大32イベントを集約します。キュー滞留と権限変更後は再照会します。30人のICU候補30分試験はプレビュー p95 304.14ms、観測72%で Fail、HTTPエラー0件、正常競合483件、意図しない確定値0件。50人は参考に同じプレビュー300ms目標と99%観測率を適用しました。観測数は各入力に割り当てた1受信者が観測窓内に受け取った件数です。初回から単独3分までの試験は保存応答と通知の観測完了までを観測窓に使用しました。最後の単独試験では観測窓を2秒に固定。30人・50人とも Pass、プレビュー観測率100%、WebSocket切断・HTTPエラー・意図しない確定値は0件でした。固定窓を使った30分試験は未実施です。各JSONに p50/p95/p99 と件数を記録しています。店舗権限の拒否、クリア、業務ロックは別の結合試験で確認しました。
+配信直前に利用者ごとに問い合わせる二重の認可を、受信候補のまとめ照会に変更しました。`1d647a0` 以降は12msの待機で最大32イベントをまとめて認可します。キュー滞留と権限変更後は再照会します。30人のICU候補30分試験はプレビュー p95 304.14ms、観測72%で Fail、HTTPエラー0件、正常競合483件、意図しない確定値0件。50人は参考に同じプレビュー300ms目標と99%観測率を適用しました。観測数は各入力に割り当てた1受信者が観測窓内に受け取った件数です。初回から単独3分までの試験は保存応答と通知の観測完了までを観測窓に使用しました。固定窓の試験と持続負荷の結果は下記を参照。店舗権限の拒否、クリア、業務ロックは別の結合試験で確認しました。
 
-初回 API、別利用者のWebSocket受信、保存応答、確定通知の合図を測定しました。ブラウザの初期描画・確定値反映・回線回復の p95、VPSでの性能、旧版の同条件比較は Not run です。負荷ツールの接続・時刻測定は同一 Windows ホストで実行し、一部の試験は独立した別の負荷検証とホストを共有しました。30人単独3分は目標内でした。30分の試行で300msを超えた条件があり、持続負荷で安定して満たすかは未確定です。
+初回 API、別利用者のWebSocket受信、保存応答、確定通知の合図を測定しました。ブラウザの初期描画・確定値反映・回線回復の p95、VPSでの性能、旧版の同条件比較は Not run です。負荷ツールの接続・時刻測定は同一 Windows ホストで実行し、一部の旧試験は独立した別の負荷検証とホストを共有しました。
 
 ICU構成の30人試験で `docker stats` を28回採取。1コアを100%としたCPUピークは PostgreSQL 65.21%、FastAPI 133.07%、Nginx 10.46%、Caddy 31.62%。各サービスのメモリ表示ピークは80.75、61.79、4.67、28.95 MiB。DB接続は採取用を含め最大14、未取得のロックは瞬間最大7、デッドロック・OOM・コンテナ再起動は0。DBサイズの採取内最大は22,533,811バイト。1回の採取でDBコンテナとCaddyにそれぞれ約1.17 MiBと24 KiBのswapがあり、APIとNginxは0でした。試験途中のログに PoolTimeout と配信認可エラーは0件。プール待ちとプロセスRSSの分布は未測定です。 [リソース証跡](evidence/resources-icu-30.json)
 
@@ -68,6 +69,25 @@ uv run --frozen python -m tests.load_live_collaboration run "$probe/fixtures.jso
 
 合成セッションファイルは試験環境の外へ共有しません。試験用のパス設定は [デプロイ手順](deployment.md) と同様に読み取り権限を確認します。
 
+### 30分の再測定と72%の切り分け（2026-12-08）
+
+**Pass。** PRの実装 `dba04d3` を維持し、4 vCPU、実行コンテナ合計3 GiB、合成データ、ループバック TLS、他の負荷試験なしで30人・30分を実行しました。2秒の観測窓で40,018件すべてを観測し、プレビュー p95 72.18ms、保存 p95 221.21ms。30秒区間で最も高いプレビュー p95 は199.98ms（開始120秒後、651件）。正常な確定競合682件、HTTPエラー・WebSocket切断・観測エラー・意図しない確定値は0件。 [集計](evidence/sustained-30-summary.json)・[応答時系列](evidence/sustained-30-latency.jsonl)
+
+| 要因 | 確認結果 |
+| --- | --- |
+| 実配信の障害 | 今回はグローバルキューへ全40,018件入り、指定受信者も全件観測。グローバルと受信者別の最大深さは16/256と15/32で、あふれは0。旧試験の保存ログでWebSocketの受付30件、編集HTTPの成功64,676件が確認できました。旧ログから個別の受信や切断コードは復元できません。 |
+| 正常な集約 | 今回は確定通知の合図39,337件のうち30,543件をキューへ投入し、同じ宛先の合図8,794件を集約しました。プレビューの `field_changed` は別経路で全件キューへ入りました。 |
+| 観測窓 | 旧プローブは保存応答と確定通知の観測終了時にプレビューの追跡を打ち切っていました。今回の同一リクエストに旧方式を当てた集計でも40,018件すべてが期限に間に合いました。旧試験で打ち切りにより何件が除外されたかは不明です。 |
+| ホスト負荷 | 旧試験は一部時間帯に同一ホストで他の負荷試験と重なっていました。APIの `docker stats` CPUピークは旧試験133.07%、今回69.70%（1コアを100%）。今回のWindows全体の記録上ピークは52%。条件差は観測しましたが、旧72%のうちホスト負荷に起因する件数は特定できません。 |
+
+リソース採取102点、キュー採取182点。PostgreSQL、FastAPI、Nginx、CaddyのCPUピークは27.42%、69.70%、7.37%、10.56%。メモリの最大表示値は113.20、58.57、4.92、60.00 MiB。DB接続は採取用を含め最大14、ロック待ちのセッションは瞬間最大5、未取得ロック最大6。デッドロック、OOM、コンテナの再起動は0。アプリのプールは累計162回待機、合計3,351msで、サンプル時点の待機中リクエストは最大0でした。今回の試験で修正を要する実行時の不具合は再現しませんでした。 [CPU・メモリ・DB時系列](evidence/sustained-30-resources.jsonl)・[配信キュー時系列](evidence/sustained-30-delivery.jsonl)
+
+#### 再測定方法
+
+隔離用Composeに一時オーバーライドを追加し、`backend/tests/observe_delivery_queues.py` を読み取り専用でコンテナの `/perf/observe_delivery_queues.py` にマウントします。`PYTHONPATH=/app` を指定し、元のUvicornオプションを維持して、ASGIの指定を `observe_delivery_queues:app --app-dir /perf` に変更します。観測用のHTTPルートは追加していません。この入口は隔離用Composeだけで使用します。
+
+上記の負荷コマンドを `--clients 30 --duration 1800 --timeline <応答時系列.jsonl>` で単独実行します。2秒の観測結果に加え、同じ実行で以前の観測窓でも間に合った件数を数えます。遅延の分位は開始から30秒単位、`DELIVERY_SAMPLE` は10秒単位で記録します。DockerのCPU・メモリと、PostgreSQLの接続・ロック待ち・デッドロックを約15秒ごとに採取します。コミットに含める証跡は集計済みの数値です。
+
 ## セキュリティ
 
 - npm 11.7.0 の初回 `npm audit` は22件（Critical 2、High 9）。互換範囲で Vue、Vite などの固定依存を更新し、0件を確認。
@@ -80,6 +100,27 @@ uv run --frozen python -m tests.load_live_collaboration run "$probe/fixtures.jso
 - Codex Security のローカル差分診断は現用worktreeと一時チェックアウトの両方で Git HEAD を解決できず Blocked。Daybreak もアクセス未付与です。GitHub のセキュリティレビュー依頼には通常のコードレビュー結果が返り、専用セキュリティ結果は未取得。コードレビューで指摘されたプレビュー失効後の表示、切断中の入力保持、再接続をまたぐIMEの更新番号を修正して回帰を実施しました。 [プレビュー失効](https://github.com/nakakohta/okiari/pull/25#discussion_r4834959343)・[切断中の入力](https://github.com/nakakohta/okiari/pull/25#discussion_r4835118648)・[IME変換](https://github.com/nakakohta/okiari/pull/25#discussion_r4835187628)
 - GitHub Codex Code Review は実装の最終SHA `0219b03` に対して完了し、追加指摘なし。 [レビュー結果](https://github.com/nakakohta/okiari/pull/25#issuecomment-7503930632)
 
+### Caddy の残存指摘（2026-12-08 再調査）
+
+公式の最新安定版は v2.11.9。試験コンテナの `caddy build-info` は `go-jose/v3 v3.0.5`、`go-jose/v4 v4.1.6`、`smallstep/certificates v0.30.2`、`x/net v0.60.0` を確認。実環境については提供済みのVPS記録が v2.11.9 と `admin off`、Let's Encrypt の短期証明書発行、Nginx へのリバースプロキシを示します。現在の稼働イメージのダイジェスト、実際にロードされた全設定、プラグインは現地での再確認が必要です。 [Caddy 安定版](https://github.com/caddyserver/caddy/releases/latest)
+
+| 指摘 | 修正状況 | 既知の利用経路と判断 |
+| --- | --- | --- |
+| CVE-2026-116587 | go-jose v3 の修正版なし。v4 は4.1.6から修正済みで、公開最新版は4.1.9。Smallstepのv4移行はマージ済み。Smallstepの最新安定版 v0.30.2 は移行前 | 影響対象は外部から渡されるJWKの解析。Caddyの `acme_server` は Smallstep のACMEサーバーハンドラーを受信経路に接続します。試験用設定は `tls internal`、本番設定例は Let's Encrypt に接続するACME発行クライアント。両方を `caddy adapt` した結果、組み込みACMEサーバーや独自JWK認証への受信経路は構成されていません。提供済みのVPS記録も同じ種類の構成です。 |
+| CVE-2026-78661 | `golang.org/x/net/html` は x/net 0.62.0から修正済み。公開最新版は0.63.0 | HTMLパーサーに信頼できないHTMLを渡す経路が条件。`caddy adapt` の結果は `reverse_proxy` と、例の `headers`、TLS発行モジュールです。テンプレート処理や追加のHTML処理モジュールはロードされず、当該パーサーへの外部入力経路は確認できませんでした。TLSやHTTP/2の利用だけで影響対象とは判定しません。 |
+
+設定に基づく到達可能性の評価です。試験設定の管理APIは無効で、公開はホストのループバックのみ。本番では既設の設定全体で `admin off`、組み込みACMEサーバー、外部JWK受付、独自のHTML解析ハンドラーの有無を読み取り専用で確認し、利用が必要な解析機能はアクセス制限と入力サイズ制限を設けます。パッケージ検出は残し、実VPSでの影響は未確定のままとします。 [Go JOSEの公式情報](https://github.com/go-jose/go-jose/security/advisories/GHSA-mgcc-cww5-fp2q)・[Smallstepの修正](https://github.com/smallstep/certificates/pull/2848)・[Goの公式情報](https://pkg.go.dev/vuln/GO-2026-6860)・[ACMEサーバー機能](https://caddyserver.com/docs/caddyfile/directives/acme_server)・[リバースプロキシ](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+
+Caddy 開発ブランチの確認時コミット `23ef0d17ecbf79da414e48e2918886d4d1356d34` は Smallstep の v4移行を含む疑似バージョン、go-jose/v4 4.1.9、x/net 0.62.0 を指定しています。この状態を含む安定版、または保守元が修正を確認したビルドが候補です。採用前にはイメージの `caddy build-info` と依存診断を確認し、隔離環境で HTTPS/WSS と証明書発行・更新を検証してから本番変更の承認を得ます。 [Caddy開発版の依存](https://github.com/caddyserver/caddy/blob/23ef0d17ecbf79da414e48e2918886d4d1356d34/go.mod)
+
+### 独立診断の起動確認（2026-12-08 再調査）
+
+対象は `524259d1bd10f7dcee0e81b33639122a79f45146` から `dba04d3c30534758f630078144b390a05401d217` のPR差分です。元リポジトリは、権限付きの読み取りで非 bare、非 shallow、HEADと対象2コミットの解決を確認。デスクトップの起動ツールはそのディレクトリにも `Review changes requires a non-bare Git worktree with a resolvable HEAD.` を返し、スキャンIDを発行しませんでした。既定のシェル実行権限でも元ディレクトリへのアクセスが拒否されました。起動ツール内部の実行環境や失敗原因は未確定です。
+
+公式CLI 0.12.1は計測用の作業中ファイルがあるチェックアウトでコミット差分を拒否しました。通常のクリーンクローンでは同じbase/headの `--dry-run` が成功。その後、既存のChatGPT認証で読み取り専用の独立診断を起動し、preflightで126ファイルを列挙しました（スキャン `6a4c6cda-38e1-4eb6-b88c-a4675e61c9f1`）。Codex Execはローカルセッションの作成時に `app runtime provisioning service is unavailable; refusing helper fallback` で終了しました。診断結果は未取得です。Daybreak は未付与で、GitHub での既存依頼も専用の診断結果を返していません。ワークスペース設定は変更していません。 [CLIの起動条件](https://learn.chatgpt.com/docs/security/cli)・[GitHub Security Reviewの利用条件](https://learn.chatgpt.com/docs/security/security-review)
+
+Ubuntu WSL2のLinuxサンドボックスを使う経路も試行しました。既存のCodexログインを確認し、臨時のNodeとクリーンクローンから同じ126ファイルを列挙しました（スキャン `00478120-7f7a-4b99-be40-5e755e888dc3`）。公式CLIが保存済みのChatGPTセッションを更新できず、診断前に停止しました。独立診断は **Blocked**。現在のWSL認証の再ログイン、または管理者によるWindowsサンドボックスの復旧後に再実行できます。 [CodexのWSL手順](https://learn.chatgpt.com/docs/windows/wsl)・[Windowsサンドボックス](https://learn.chatgpt.com/docs/windows/windows-sandbox)
+
 ## 本番前の残件
 
-本番判断は保留。実VPSの公開IP証明書と更新、実データ抽出と切替、現場ネットワークのレイテンシ、iOS Safari と Android Chrome の実端末、旧版との同条件負荷、固定窓での持続負荷、業務側が決める集計定義は Not run。専用の独立セキュリティレビューは Blocked。承認手順は [移行と切り戻し](migration.md) を参照。
+本番判断は保留。実VPSのCaddy実構成・安定修正版の確認、公開IP証明書と更新、実データ抽出と切替、現場ネットワークのレイテンシ、iOS Safari と Android Chrome の実端末、旧版との同条件負荷、業務側が決める集計定義は残件です。専用の独立セキュリティレビューは Blocked。承認手順は [移行と切り戻し](migration.md) を参照。

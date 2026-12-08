@@ -19,3 +19,7 @@ DB は Psycopg 3 を採用する。同期RESTの既存サービスを接続プ�
 検証は `npm run build`、`npm run test:realtime`、`uv run --frozen python -m unittest discover -s tests`、合成データの専用Composeを使用する。合否と未実施は [検証記録](docs/test-report.md) へ残す。実DBデータ抽出、VPS変更、切替、旧環境停止、mainマージは人間の承認後。
 
 旧版コードと既存の Supabase 固有試験は保全ブランチに置いた。新環境の認証・配信・並行保存テストはCookieと実PostgreSQLを使用する。転送ヘッダーと Dockerfile は診断に基づいて修正した。本番リリースは保留し、診断・性能・実機検証の残件を [検証記録](docs/test-report.md) に明記する。
+
+## PR #25 リリースゲートの再確認
+
+基準は `dba04d3c30534758f630078144b390a05401d217` と保存済みの `docs/evidence/`。観測窓2秒の単独30人・30分は Pass。プレビュー全40,018件、p95 72.18ms、保存p95 221.21ms、確定値の不整合0件。p95 300ms、観測率99%、保存p95 2秒の基準を維持した。旧試験の72%は再現せず、当時の欠測の内訳は確定できない。実行時コードは維持し、計測のみ追加した。Caddyの2件は安定修正版と実VPSの実構成の確認待ち。独立診断は起動環境の問題で未完了。 [検証記録](docs/test-report.md)
