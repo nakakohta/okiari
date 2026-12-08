@@ -1,6 +1,6 @@
 services:
   db:
-    image: okiari-postgres-pg:17.12-r1
+    image: okiari-postgres-pg:17.12-r2
     build:
       context: ./infra
       dockerfile: Dockerfile.postgres

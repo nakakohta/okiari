@@ -91,11 +91,12 @@ class Target:
     record_id: int
 
 
-def resolve(board_key: str, user: CurrentUser, payload: LiveFieldPreview, canonical: str | int) -> Target:
+def resolve(board_key: str, user: CurrentUser, payload: LiveFieldPreview, canonical: str | int,
+            *, board_id: int | None = None) -> Target:
     table, _ = _resource(payload.resource, board_key)
     if payload.field not in LIVE_FIELDS.get(payload.resource, ()):
         raise bad_request("Unsupported live field")
-    board_id = _board(board_key)["id"]
+    board_id = _board(board_key)["id"] if board_id is None else board_id
     values = _validate_values(payload.resource, {payload.field: canonical}, create=False)
     resource = payload.resource
     search = {"id": payload.recordId}
@@ -242,25 +243,32 @@ class Reservations:
 edits = Reservations()
 
 
-def authorize_sessions(digests: list[bytes], store: int | None, *, report: bool, scoped: bool) -> set[bytes]:
+def session_policies(digests: list[bytes]) -> dict[bytes, tuple[str, set[int]]]:
     with transaction():
         lock_access()
-        return matching_sessions(digests, store, report=report, scoped=scoped)
+        rows = execute(
+            "SELECT s.digest,r.code,ARRAY(SELECT a.store_id FROM user_store_assignments a "
+            "WHERE a.user_id=u.id AND a.can_view) AS stores "
+            "FROM app_sessions s JOIN app_users u ON u.id=s.user_id "
+            "JOIN local_identities i ON i.id=u.id JOIN app_roles r ON r.id=u.role_id "
+            "WHERE s.digest=ANY(%s) AND s.started_at>now()-interval '30 days' "
+            "AND s.last_activity>now()-interval '24 hours' AND u.is_active AND NOT i.must_change_password "
+            "AND r.code IN ('admin','leader','sub_leader','viewer')",
+            (digests,),
+        )
+    return {row["digest"]: (row["code"], set(row["stores"])) for row in rows}
 
 
-def matching_sessions(digests: list[bytes], store: int | None, *, report: bool, scoped: bool) -> set[bytes]:
-    rows = execute(
-        "SELECT s.digest FROM app_sessions s JOIN app_users u ON u.id=s.user_id "
-        "JOIN local_identities i ON i.id=u.id JOIN app_roles r ON r.id=u.role_id "
-        "WHERE s.digest=ANY(%s) AND s.started_at>now()-interval '30 days' "
-        "AND s.last_activity>now()-interval '24 hours' AND u.is_active AND NOT i.must_change_password "
-        "AND r.code IN ('admin','leader','sub_leader','viewer') "
-        "AND (NOT %s OR r.code='admin' OR (NOT %s AND r.code='leader') "
-        "OR EXISTS (SELECT 1 FROM user_store_assignments a "
-        "WHERE a.user_id=u.id AND a.store_id=%s::bigint AND a.can_view))",
-        (digests, scoped, report, store),
-    )
-    return {row["digest"] for row in rows}
+def can_deliver(policy: tuple[str, set[int]] | None, store: int | None, *, report: bool, scoped: bool) -> bool:
+    if policy is None:
+        return False
+    role, stores = policy
+    return not scoped or role == "admin" or (not report and role == "leader") or store in stores
+
+
+def authorize_sessions(digests: list[bytes], store: int | None, *, report: bool, scoped: bool) -> set[bytes]:
+    return {digest for digest, policy in session_policies(digests).items()
+            if can_deliver(policy, store, report=report, scoped=scoped)}
 
 
 @dataclass(eq=False)
@@ -307,33 +315,45 @@ class Hub:
 
     async def dispatch(self):
         while True:
-            topic, message, store, scoped, hint = await self.events.get()
-            groups = list(self.clients) if topic is None else [topic]
-            for group in groups:
-                clients = self.clients.get(group, set()).copy()
-                if not clients:
-                    continue
-                authorization_revision = access_revision()
+            events = [await self.events.get()]
+            # Authenticate the recipients of one burst together. The small wait
+            # absorbs simultaneous inputs without a database request per event.
+            await asyncio.sleep(0.012)
+            while len(events) < 32:
                 try:
-                    allowed = await asyncio.to_thread(
-                        authorize_sessions, list({c.digest for c in clients}), store,
-                        report=group in REPORT_TABLES, scoped=scoped,
-                    )
-                except (psycopg.Error, RuntimeError, PoolTimeout, TooManyRequests):
-                    allowed = set()
-                    logger.warning("Realtime authorization unavailable")
-                    for client in clients:
-                        client.congested.set()
-                checked_at = monotonic()
+                    events.append(self.events.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            deliveries = []
+            clients = set()
+            for topic, message, store, scoped, hint in events:
+                if hint:
+                    self.pending_hints.discard(hint)
+                groups = list(self.clients) if topic is None else [topic]
+                for group in groups:
+                    recipients = self.clients.get(group, set()).copy()
+                    if recipients:
+                        clients.update(recipients)
+                        deliveries.append((group, recipients, message, store, scoped))
+            if not clients:
+                continue
+            authorization_revision = access_revision()
+            try:
+                policies = await asyncio.to_thread(session_policies, list({c.digest for c in clients}))
+            except (psycopg.Error, RuntimeError, PoolTimeout, TooManyRequests):
+                logger.warning("Realtime authorization unavailable")
                 for client in clients:
-                    if client.digest not in allowed:
+                    client.congested.set()
+                continue
+            checked_at = monotonic()
+            for group, recipients, message, store, scoped in deliveries:
+                for client in recipients:
+                    if not can_deliver(policies.get(client.digest), store, report=group in REPORT_TABLES, scoped=scoped):
                         continue
                     try:
                         client.queue.put_nowait((message, store, scoped, checked_at, authorization_revision))
                     except asyncio.QueueFull:
                         client.congested.set()
-            if hint:
-                self.pending_hints.discard(hint)
 
     def listen(self, stop: Event):
         backoff = 0.25
@@ -395,7 +415,7 @@ def commit_live_field(board_key: str, payload: EditId, current_user: BusinessEdi
         raise conflict("Edit does not match this board")
     change = edit.payload
     value = _canonical_value(change.field, change.value)
-    target = resolve(board_key, current_user, change, value)
+    target = resolve(board_key, current_user, change, value, board_id=board_id)
     if target.field_key != edit.target.field_key or generation(target) != edit.generation:
         raise conflict("The board changed. Start a new edit.")
     rows = execute(

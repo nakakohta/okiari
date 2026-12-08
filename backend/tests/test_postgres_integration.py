@@ -137,6 +137,20 @@ class PostgresIntegration(unittest.TestCase):
         self.assertEqual(changed.status_code, 204, changed.text)
         self.assertFalse(reset.get("/auth/me").json()["must_change_password"])
 
+    def test_operator_can_recover_an_active_account_without_browser_credentials(self):
+        from app.manage import operator_reset_password
+
+        email, user_id = self.add_user("viewer")
+        old = self.session(email)
+        with self.owner() as conn:
+            operator_reset_password(conn, email, PASSWORD)
+            action = conn.execute("SELECT action FROM audit_logs WHERE target_id=%s AND user_id IS NULL "
+                                  "ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()[0]
+        self.assertEqual(action, "operator_reset")
+        self.assertEqual(old.get("/auth/me").status_code, 401)
+        fresh = self.session(email)
+        self.assertTrue(fresh.get("/auth/me").json()["must_change_password"])
+
     def test_migrated_bcrypt_password_is_upgraded_on_login(self):
         email, user_id = self.add_user("viewer")
         legacy = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt(rounds=8)).decode()

@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
@@ -34,6 +35,17 @@ def main():
         cookie_settings = {"ignore_https_errors": True}
         left = browser.new_context(viewport={"width": 1440, "height": 900}, **cookie_settings).new_page()
         right = browser.new_context(**driver.devices["Pixel 7"], **cookie_settings).new_page()
+        right.add_init_script("""
+            const Wire = window.WebSocket;
+            window.okiariTestSockets = new Set();
+            window.WebSocket = class extends Wire {
+                constructor(...args) {
+                    super(...args);
+                    window.okiariTestSockets.add(this);
+                    this.addEventListener('close', () => window.okiariTestSockets.delete(this));
+                }
+            };
+        """)
         request_urls = []
         errors = []
         for page in (left, right):
@@ -73,6 +85,17 @@ def main():
         right.reload()
         expect(field_b).to_have_value(marker)
         assert right.locator(".table-wrap").first.evaluate("table => table.scrollWidth > table.clientWidth")
+        right.evaluate("window.okiariTestSockets.forEach(socket => socket.close())")
+        right.context.set_offline(True)
+        expect(right.get_by_text("● 再接続中")).to_be_visible()
+        recovered = f"再接続 {uuid4().hex[:8]}"
+        with left.expect_response(lambda response: response.url.endswith("/live/commit") and response.status == 200):
+            field_a.fill(recovered)
+            field_a.blur()
+        start = perf_counter()
+        right.context.set_offline(False)
+        expect(field_b).to_have_value(recovered, timeout=5000)
+        recovery_ms = (perf_counter() - start) * 1000
         left.screenshot(path=str(args.output / "desktop.png"), full_page=True)
         right.screenshot(path=str(args.output / "mobile-emulation.png"), full_page=True)
         outside = [url for url in request_urls if not url.startswith(args.url + "/")
@@ -81,6 +104,7 @@ def main():
         assert not errors, f"Unexpected browser errors: {errors}"
         browser.close()
     print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, save and refetch")
+    print(f"One browser reconnect and refetch sample: {recovery_ms:.0f} ms")
 
 
 if __name__ == "__main__":

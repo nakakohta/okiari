@@ -8,6 +8,7 @@ from pathlib import Path
 
 import psycopg
 from psycopg import sql
+from email_validator import validate_email
 
 from app.core.passwords import hash_password
 from app.core.postgres import connection_options
@@ -100,11 +101,13 @@ def seed(conn, demo: bool) -> None:
             )
 
 
-def bootstrap_admin(conn, email: str, display_name: str, password: str) -> None:
-    from email_validator import validate_email
-
+def validate_new_password(password: str) -> None:
     if len(password) < 12 or len(password) > 128:
         raise ValueError("Password must contain 12 to 128 characters")
+
+
+def bootstrap_admin(conn, email: str, display_name: str, password: str) -> None:
+    validate_new_password(password)
     email = validate_email(email, check_deliverability=False).normalized.lower()
     display_name = display_name.strip()
     if not 1 <= len(display_name) <= 255:
@@ -123,6 +126,25 @@ def bootstrap_admin(conn, email: str, display_name: str, password: str) -> None:
             "INSERT INTO app_users (id,email,display_name,role_id) VALUES (%s,%s,%s,%s)",
             (user_id, email, display_name, role_id[0]),
         )
+        conn.execute("INSERT INTO audit_logs (action,target_table,target_id) VALUES ('bootstrap_admin','app_users',%s)",
+                     (str(user_id),))
+
+
+def operator_reset_password(conn, email: str, password: str) -> None:
+    validate_new_password(password)
+    email = validate_email(email, check_deliverability=False).normalized.lower()
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(8127, 0)")
+        rows = conn.execute("SELECT id FROM app_users WHERE lower(email)=%s AND is_active", (email,)).fetchall()
+        if len(rows) != 1:
+            raise RuntimeError("Expected exactly one active account for this address")
+        user_id = rows[0][0]
+        conn.execute("UPDATE local_identities SET password_hash=%s, must_change_password=true, "
+                     "password_reset_expires_at=now()+interval '24 hours' WHERE id=%s",
+                     (hash_password(password), user_id))
+        conn.execute("DELETE FROM app_sessions WHERE user_id=%s", (user_id,))
+        conn.execute("INSERT INTO audit_logs (action,target_table,target_id) VALUES ('operator_reset','app_users',%s)",
+                     (str(user_id),))
 
 
 def main() -> None:
@@ -134,6 +156,8 @@ def main() -> None:
     admin = sub.add_parser("bootstrap-admin")
     admin.add_argument("email")
     admin.add_argument("display_name")
+    reset = sub.add_parser("reset-password")
+    reset.add_argument("email")
     args = parser.parse_args()
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, **connection_options()) as conn:
         conn.execute("SET search_path TO public")
@@ -142,10 +166,13 @@ def main() -> None:
         elif args.command == "seed":
             seed(conn, args.demo)
         else:
-            password = getpass.getpass("New administrator password: ")
+            password = getpass.getpass("New password: ")
             if password != getpass.getpass("Confirm password: "):
                 parser.error("Passwords do not match")
-            bootstrap_admin(conn, args.email, args.display_name, password)
+            if args.command == "bootstrap-admin":
+                bootstrap_admin(conn, args.email, args.display_name, password)
+            else:
+                operator_reset_password(conn, args.email, password)
 
 
 if __name__ == "__main__":
