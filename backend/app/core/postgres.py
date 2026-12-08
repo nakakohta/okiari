@@ -20,20 +20,24 @@ def connection_options() -> dict:
 
 
 pool: ConnectionPool | None = None
+delivery_pool: ConnectionPool | None = None
 _access_revision = 0
 _access_revision_lock = Lock()
 
 
 class Transaction:
-    def __init__(self) -> None:
+    def __init__(self, connections: ConnectionPool | None = None) -> None:
         self._conn: Connection | None = None
+        self._pool = connections
         self._changes_access = False
 
     def connection(self) -> Connection:
         if self._conn is None:
-            if pool is None:
+            if self._pool is None:
+                self._pool = pool
+            if self._pool is None:
                 raise RuntimeError("PostgreSQL pool is unavailable")
-            self._conn = pool.getconn()
+            self._conn = self._pool.getconn()
         return self._conn
 
     def finish(self, commit: bool) -> None:
@@ -47,7 +51,7 @@ class Transaction:
             else:
                 self._conn.rollback()
         finally:
-            pool.putconn(self._conn)
+            self._pool.putconn(self._conn)
 
     async def finish_request(self, commit: bool, executor: Executor | None) -> None:
         if self._conn is not None:
@@ -63,38 +67,39 @@ transaction_state: ContextVar[Transaction | None] = ContextVar("transaction_stat
 
 
 def open_pool() -> None:
-    global pool
-    pool = ConnectionPool(
-        os.getenv("DATABASE_URL", ""),
-        kwargs={
-            "row_factory": dict_row,
-            "options": "-c search_path=public -c statement_timeout=5000 -c lock_timeout=3500 "
-                       "-c idle_in_transaction_session_timeout=10000",
-            **connection_options(),
-        },
-        min_size=1,
-        max_size=12,
-        max_waiting=48,
-        timeout=4,
-        open=False,
-    )
+    global pool, delivery_pool
+    dsn = os.getenv("DATABASE_URL", "")
+    options = {
+        "row_factory": dict_row,
+        "options": "-c search_path=public -c statement_timeout=5000 -c lock_timeout=3500 "
+                   "-c idle_in_transaction_session_timeout=10000",
+        **connection_options(),
+    }
+    # Reserve one of the existing 12 connections for the single delivery lookup.
+    # A burst of waiting board transactions must not block recipient reauthorization.
+    pool = ConnectionPool(dsn, kwargs=options, min_size=1, max_size=11, max_waiting=48, timeout=4, open=False)
+    delivery_pool = ConnectionPool(dsn, kwargs=options, min_size=1, max_size=1, max_waiting=1, timeout=4, open=False)
     pool.open(wait=True, timeout=10)
+    delivery_pool.open(wait=True, timeout=10)
 
 
 def close_pool() -> None:
-    global pool
+    global pool, delivery_pool
+    if delivery_pool is not None:
+        delivery_pool.close()
+        delivery_pool = None
     if pool is not None:
         pool.close()
         pool = None
 
 
 @contextmanager
-def transaction() -> Iterator[None]:
+def transaction(*, connections: ConnectionPool | None = None) -> Iterator[None]:
     """Group calls from the CLI or a WebSocket worker into one transaction."""
     if transaction_state.get() is not None:
         yield
         return
-    state = Transaction()
+    state = Transaction(connections)
     token = transaction_state.set(state)
     commit = False
     try:
@@ -105,6 +110,15 @@ def transaction() -> Iterator[None]:
             state.finish(commit)
         finally:
             transaction_state.reset(token)
+
+
+@contextmanager
+def delivery_transaction() -> Iterator[None]:
+    connections = delivery_pool
+    if connections is None or transaction_state.get() is not None:
+        raise RuntimeError("Delivery requires its own PostgreSQL transaction")
+    with transaction(connections=connections):
+        yield
 
 
 def execute(query, params=()) -> list[dict]:

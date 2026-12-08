@@ -20,7 +20,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.core.auth import BusinessEditorUser, CurrentUser, SESSION_PATTERN, authenticate, cookie_name
 from app.core.errors import bad_request, conflict, forbidden, not_found
-from app.core.postgres import access_revision, connection_options, execute, lock_access, mark_access_change, transaction
+from app.core.postgres import (
+    access_revision, connection_options, delivery_transaction, execute, lock_access, mark_access_change, transaction,
+)
 from app.core.repository import repository
 from app.routers.collaborative import (
     BOARD_TABLES, POSTGRES_INTEGER_MAX, _board, _inventory_replace, _meal_drink_cell_row,
@@ -256,7 +258,7 @@ class DeliveryPolicy:
 
 
 def session_policies(digests: list[bytes]) -> tuple[float, dict[bytes, DeliveryPolicy]]:
-    with transaction():
+    with delivery_transaction():
         lock_access()
         observed_at = monotonic()
         rows = execute(

@@ -9,6 +9,8 @@ import json
 from threading import Lock
 from time import monotonic
 
+from starlette.websockets import WebSocket
+
 from app.core import postgres
 from app.main import app
 from app.routers.live_collaboration import hub
@@ -18,6 +20,7 @@ from app.routers.live_collaboration import hub
 async def observed_lifespan(app):
     start, add, submit = hub.start, hub.add, hub.submit
     counters = Counter()
+    delivery_ms = {}
     incoming = Counter()
     peak = Counter()
     incoming_lock = Lock()
@@ -25,6 +28,29 @@ async def observed_lifespan(app):
     executor_metrics = {}
     loop = asyncio.get_running_loop()
     run_in_executor = loop.run_in_executor
+    authorize = hub.authorization_for
+    send_text = WebSocket.send_text
+
+    def record(stage, elapsed):
+        data = delivery_ms.setdefault(stage, Counter())
+        elapsed *= 1000
+        data["n"] += 1
+        data["max"] = max(data["max"], round(elapsed, 2))
+        data["over_100ms"] += elapsed > 100
+
+    async def observed_authorize(recipients, **kwargs):
+        started = monotonic()
+        try:
+            return await authorize(recipients, **kwargs)
+        finally:
+            record("batch_auth" if kwargs.get("fresh") else "shared_auth", monotonic() - started)
+
+    async def observed_send(socket, data):
+        started = monotonic()
+        try:
+            await send_text(socket, data)
+        finally:
+            record("asgi_send", monotonic() - started)
 
     def observed_executor(executor, action, *args):
         target = action.args[0] if isinstance(action, partial) and action.args else action
@@ -56,6 +82,8 @@ async def observed_lifespan(app):
 
     def observe(queue, name, message_index):
         put = queue.put_nowait
+        get = queue.get
+        enqueued = {}
 
         def observed_put(item):
             kind = item[message_index]["type"]
@@ -66,8 +94,20 @@ async def observed_lifespan(app):
                 raise
             counters[f"{name}_{kind}"] += 1
             peak[name] = max(peak[name], queue.qsize())
+            if name == "client":
+                enqueued[id(item)] = monotonic()
+
+        async def observed_get():
+            item = await get()
+            queued_at = enqueued.pop(id(item), None)
+            if queued_at is not None:
+                record(f"{name}_queue", monotonic() - queued_at)
+            return item
 
         queue.put_nowait = observed_put
+        # Dispatch also drains Hub events with get_nowait. Only sample per-client queues here.
+        if name == "client":
+            queue.get = observed_get
 
     def observed_start():
         start()
@@ -102,11 +142,15 @@ async def observed_lifespan(app):
                 "submitted_total": submitted,
                 "queue_total": dict(counters),
                 "pool": postgres.pool.get_stats(),
+                "delivery_pool": postgres.delivery_pool.get_stats() if getattr(postgres, "delivery_pool", None) else {},
                 "executor": executor_stats,
+                "delivery_stage_ms": delivery_ms,
             }), flush=True)
             peak.clear()
 
     hub.start, hub.add, hub.submit = observed_start, observed_add, observed_submit
+    hub.authorization_for = observed_authorize
+    WebSocket.send_text = observed_send
     loop.run_in_executor = observed_executor
     try:
         async with original_lifespan(app):
@@ -119,6 +163,8 @@ async def observed_lifespan(app):
                     await sampler
     finally:
         hub.start, hub.add, hub.submit = start, add, submit
+        hub.authorization_for = authorize
+        WebSocket.send_text = send_text
         loop.run_in_executor = run_in_executor
 
 
