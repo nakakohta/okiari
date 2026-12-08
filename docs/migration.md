@@ -8,14 +8,30 @@
 
 ## 抽出・照合
 
-バックエンドの作業ディレクトリで以下を実行します。`/private/okiari-bundle` は空の新規パスです。
+抽出担当者の管理端末で、旧DBの正規ホストと信頼するCA、専用の読み取り資格を設定します。`/private/okiari-bundle` は新規のパスです。`PGPASSFILE` は管理端末上で `0600`。対象の切替責任者が旧環境の書き込み凍結とバックアップを確認してから実行します。
 
 ```sh
-uv run --locked python -m app.legacy_migration export /private/okiari-bundle --approved-live-export
-# DATABASE_URL はここで新しい空のDBの DDL 所有者接続に切り替える
-uv run --locked python -m app.manage migrate
-uv run --locked python -m app.legacy_migration verify /private/okiari-bundle
-uv run --locked python -m app.legacy_migration import /private/okiari-bundle
+export LEGACY_SOURCE_URL='postgresql://readonly@実DBの正規ホスト名/対象DB?sslrootcert=/private/old-db-ca.pem'
+export PGPASSFILE=/private/legacy-pgpass
+cd backend
+uv run --frozen python -m app.legacy_migration export /private/okiari-bundle --approved-live-export
+```
+
+抽出CLIは証明書とホスト名を検証するTLS接続を必須にします。エクスポート元のサービス資格・CAは組織の保管経路から取得します。移行束は暗号化された経路で担当者に渡し、ファイル群を `0600`、バンドルを `0700` でDB担当のホスト上に保管します。 [PostgreSQLのTLS接続オプション](https://www.postgresql.org/docs/17/libpq-connect.html)
+
+インポート担当者は[デプロイ手順](deployment.md)の固定SHAと本番用の別プロジェクトを使用し、公開プロキシを接続する前に新規Volumeを準備します。以下はリポジトリのルートで実行します。バンドル作成者のUIDで読み取り専用マウントを使用し、Composeの環境が指定するDDL所有者で空DBを検証・移行します。
+
+```sh
+# COMPOSE_PROJECT_NAME と OKIARI_ENV_FILE は承認済み本番候補の専用設定。
+export OKIARI_IMAGE_TAG="$OKIARI_DEPLOY_SHA"
+target=(docker compose -p "$COMPOSE_PROJECT_NAME" --env-file "$OKIARI_ENV_FILE" -f docker-compose.prod.yml)
+"${target[@]}" build db migrate
+"${target[@]}" up -d --wait db
+"${target[@]}" run --rm --no-deps migrate python -m app.manage migrate
+"${target[@]}" run --rm --no-deps --user "$(id -u):$(id -g)" \
+    -v /private/okiari-bundle:/transfer:ro migrate python -m app.legacy_migration verify /transfer
+"${target[@]}" run --rm --no-deps --user "$(id -u):$(id -g)" \
+    -v /private/okiari-bundle:/transfer:ro migrate python -m app.legacy_migration import /transfer
 ```
 
 対象DBをシードせずにスキーマだけ作成します。旧DBに合わせて新規DBを ICU `en-US` で初期化し、タイムゾーンはUTCにします。verify は全 COPY、外部キー、CHECK、順序、件数、列、ハッシュ照合の後、すべてロールバックします。照合ロケールとプロバイダーの一致を必須とし、ICU バージョンの差は結果に表示します。import は同一バンドルの再実行時に、データを再挿入せずに同一性を確認します。シーケンスは旧DBの次IDと最大IDを照合し、トランザクション内で再開位置を設定します。行ハッシュやコピー内容は公開しません。UUID、論理削除、監査、作業日集計を旧版と照合し、管理者・リーダー・サブリーダー・閲覧者で各業務のスモークを行います。集計定義の現場判断は [要件対応](requirements.md) を確認してください。

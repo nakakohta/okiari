@@ -1,5 +1,11 @@
 # PostgreSQLセルフホスティング移行
 
+## 最終セキュリティ確認とデプロイ準備
+
+基準 `8cac9b312729360b58569fe5ce763363c0f8dfac` と前回実行時候補 `0612dfc53b54f5091457c6e14498bed69aa275ec` を確認し、隔離デプロイ用の実行時候補を `72d0b430f935ffd9bbb169a53f8e619e18593b56` に固定した。独立静的レビューの指摘を修正し、同じSHAで初回起動、更新、復元、切り戻し、DB再起動を合成データで確認した。 [リハーサル](docs/evidence/deployment-rehearsal-2026-12-09.md)
+
+HTTP・WebSocket・DBの実行時ファイルと依存バイナリの同一性を確認し、30人・30分 Pass と50人追加負荷 Failを引き継いだ。次はチームが容量・ポート・ネットワークを確認し、非公開の隔離デプロイを実施する。本番公開はCaddyのHigh解消、必要な動的検証、実VPS受入、実データ照合、切替承認が済むまで保留する。 [監査結果](docs/security/security-review.md)・[チーム手順](docs/deployment.md)・[実データ移行](docs/migration.md)
+
 ## 性能改善と候補の再検証
 
 基準は `380f564bce2722367ebee13efe4c13b0cb952535`。作業は既存の検証用worktreeとローカル隔離Composeで進める。
