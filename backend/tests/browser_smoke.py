@@ -13,11 +13,13 @@ ROUTES = ("/dashboard", "/meal-report-drink", "/meal-report-food", "/drink-suppl
 
 
 def login(page, url, email, password):
-    page.goto(f"{url}/login", wait_until="domcontentloaded")
+    response = page.goto(f"{url}/login", wait_until="domcontentloaded")
+    assert response is not None
     page.locator("input[type=email]").fill(email)
     page.locator("input[autocomplete=current-password]").fill(password)
     page.get_by_role("button", name="ログイン", exact=True).click()
     expect(page).to_have_url(f"{url}/dashboard")
+    return response
 
 
 def main():
@@ -51,7 +53,9 @@ def main():
         for page in (left, right):
             page.on("request", lambda request: request_urls.append(request.url))
             page.on("pageerror", lambda error: errors.append(str(error)))
-            login(page, args.url, "admin@example.org", "OnlyForSyntheticTest2026!")
+            response = login(page, args.url, "admin@example.org", "OnlyForSyntheticTest2026!")
+            assert "frame-ancestors 'none'" in response.headers.get("content-security-policy", "")
+            assert "camera=()" in response.headers.get("permissions-policy", "")
             for route in ROUTES:
                 page.goto(args.url + route, wait_until="networkidle")
                 expect(page.locator("main h1").first).to_be_visible()
@@ -62,6 +66,10 @@ def main():
         row_field = 'input[data-live-field^="d-rows:"][data-live-field$=":note"]'
         field_a = left.locator(row_field).first
         field_b = right.locator(row_field).first
+        expect(left.locator(".d-table").first).to_be_visible()
+        if not field_a.count():
+            left.get_by_role("button", name="＋行追加", exact=True).first.click()
+            expect(field_a).to_be_visible()
         committed = field_b.input_value()
         abandoned = f"未確定 {uuid4().hex[:8]}"
         marker = f"共同編集中 {uuid4().hex[:8]}"
