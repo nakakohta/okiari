@@ -11,5 +11,7 @@ https://{$OKIARI_PUBLIC_IP} {
 		}
 	}
 	header Strict-Transport-Security "max-age=31536000"
-	reverse_proxy 127.0.0.1:8080
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-For {remote_host}
+	}
 }

@@ -84,13 +84,15 @@ def _allowed_store_ids(current_user: AuthenticatedUser, *, edit: bool = False) -
         return None
 
     permission_column = "can_edit" if edit else "can_view"
-    response = (
+    query = (
         repository.table("user_store_assignments")
         .select("store_id")
         .eq("user_id", current_user.auth_user_id)
         .eq(permission_column, True)
-        .execute()
     )
+    if edit:
+        query.eq("can_view", True)
+    response = query.execute()
     return [int(item["store_id"]) for item in (getattr(response, "data", None) or [])]
 
 

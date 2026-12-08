@@ -1,10 +1,12 @@
 """Run with an isolated seeded PostgreSQL and test-only credentials."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import os
 import unittest
 from uuid import uuid4
 
+import bcrypt
 from fastapi.testclient import TestClient
 import psycopg
 
@@ -135,6 +137,19 @@ class PostgresIntegration(unittest.TestCase):
         self.assertEqual(changed.status_code, 204, changed.text)
         self.assertFalse(reset.get("/auth/me").json()["must_change_password"])
 
+    def test_migrated_bcrypt_password_is_upgraded_on_login(self):
+        email, user_id = self.add_user("viewer")
+        legacy = bcrypt.hashpw(PASSWORD.encode(), bcrypt.gensalt(rounds=8)).decode()
+        with self.owner() as conn:
+            conn.execute("UPDATE local_identities SET password_hash=%s WHERE id=%s", (legacy, user_id))
+        viewer = self.session(email)
+        self.assertEqual(viewer.get("/auth/me").status_code, 200)
+        with self.owner() as conn:
+            migrated = conn.execute(
+                "SELECT password_hash LIKE '$argon2id$%%' FROM local_identities WHERE id=%s", (user_id,)
+            ).fetchone()[0]
+        self.assertTrue(migrated)
+
     def test_disallowed_origin_and_logout_invalidates_session(self):
         old_cookie = dict(self.a.cookies)
         blocked = self.a.post("/auth/logout", headers={"Origin": "https://elsewhere.test"})
@@ -144,6 +159,110 @@ class PostgresIntegration(unittest.TestCase):
         replay = TestClient(app, base_url=ORIGIN, cookies=old_cookie)
         self.addCleanup(replay.close)
         self.assertEqual(replay.get("/auth/me").status_code, 401)
+
+    def test_session_expiry_and_temporary_password_expiry(self):
+        token = self.b.cookies.get("__Host-okiari_session")
+        with self.owner() as conn:
+            conn.execute("UPDATE app_sessions SET last_activity=now()-interval '25 hours' WHERE digest=%s",
+                         (sha256(token.encode()).digest(),))
+        self.assertEqual(self.b.get("/auth/me").status_code, 401)
+        email, user_id = self.add_user("viewer")
+        self.assertEqual(self.a.post(f"/users/{user_id}/password-reset",
+                                    json={"password": PASSWORD}).status_code, 204)
+        with self.owner() as conn:
+            conn.execute("UPDATE local_identities SET password_reset_expires_at=now()-interval '1 second' WHERE id=%s",
+                         (user_id,))
+        self.assertEqual(self.server.post("/auth/login", headers={"Origin": ORIGIN},
+                                         json={"email": email, "password": PASSWORD}).status_code, 401)
+
+    def test_last_admin_is_protected_against_two_concurrent_demotions(self):
+        primary = self.a.get("/auth/me").json()["user"]["id"]
+        email, second_id = self.add_user("admin")
+        second = self.session(email)
+        with self.owner() as conn:
+            viewer_role = conn.execute("SELECT id FROM app_roles WHERE code='viewer'").fetchone()[0]
+            admin_role = conn.execute("SELECT id FROM app_roles WHERE code='admin'").fetchone()[0]
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                requests = [
+                    pool.submit(self.a.patch, f"/users/{second_id}/role", json={"role_id": viewer_role}),
+                    pool.submit(second.patch, f"/users/{primary}/role", json={"role_id": viewer_role}),
+                ]
+                statuses = sorted(item.result().status_code for item in requests)
+            self.assertEqual(statuses[0], 200)
+            self.assertIn(statuses[1], [401, 403, 409])
+            with self.owner() as conn:
+                users = conn.execute("SELECT count(*) FROM app_users WHERE role_id=%s AND is_active", (admin_role,))
+                self.assertEqual(users.fetchone()[0], 1)
+        finally:
+            with self.owner() as conn:
+                conn.execute("UPDATE app_users SET role_id=%s WHERE id=%s", (admin_role, primary))
+                conn.execute("UPDATE app_users SET role_id=%s WHERE id=%s", (viewer_role, second_id))
+
+    def test_preview_delivery_requires_current_store_assignment(self):
+        email, user_id = self.add_user("viewer")
+        viewer = self.session(email)
+        with self.owner() as conn:
+            store = conn.execute("INSERT INTO stores(name) VALUES (%s) RETURNING id", (f"Test {uuid4()}",)).fetchone()[0]
+            conn.execute("INSERT INTO user_store_assignments(user_id,store_id) VALUES (%s,%s)", (user_id, store))
+        row = self.a.post("/boards/drink-refill/d-rows", json={"values": {"store_id": store, "scope": "drink"}})
+        self.assertEqual(row.status_code, 201, row.text)
+        with viewer.websocket_connect("/ws/boards/drink-refill") as socket:
+            epoch = socket.receive_json()["epoch"]
+            self.preview(self.a, epoch, "other store")
+            self.preview(self.a, epoch, "allowed", recordId=row.json()["id"])
+            messages = [socket.receive_json()]
+            if messages[0]["type"] == "changed":
+                messages.append(socket.receive_json())
+            self.assertEqual(messages[-1]["type"], "field_changed")
+            self.assertEqual(messages[-1]["value"], "allowed")
+        self.a.delete(f"/boards/drink-refill/d-rows/{row.json()['id']}")
+
+    def test_postgres_app_role_cannot_change_schema_or_manage_roles(self):
+        from app.core.postgres import connection_options
+
+        with psycopg.connect(os.environ["DATABASE_URL"], **connection_options()) as conn:
+            role = conn.execute(
+                "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, "
+                "has_schema_privilege(current_user,'public','CREATE') "
+                "FROM pg_roles WHERE rolname=current_user"
+            ).fetchone()
+        self.assertEqual(role, (False, False, False, False, False))
+
+    def test_restore_removes_a_later_cell_and_rejects_its_pending_edit(self):
+        board = "/boards/meal-drink"
+        row = self.a.post(board + "/md-rows", json={"values": {"floor_group": "first", "booth": "ドリンク売店"}})
+        col = self.a.post(board + "/md-columns", json={"values": {"floor_group": "first", "title": "fixture"}})
+        self.assertEqual(row.status_code, 201, row.text)
+        self.assertEqual(col.status_code, 201, col.text)
+        action = self.a.post(board + "/actions/clear", json={"floor_group": "first"})
+        self.assertEqual(action.status_code, 200, action.text)
+        snapshot = action.json()["snapshot_id"]
+        coords = {"row_id": row.json()["id"], "column_id": col.json()["id"]}
+        cell = self.a.post(board + "/md-cells", json={"values": {**coords, "value": "after snapshot"}})
+        self.assertEqual(cell.status_code, 201, cell.text)
+        with self.a.websocket_connect("/ws/boards/meal-drink") as socket:
+            epoch = socket.receive_json()["epoch"]
+            identity = {"clientId": self.client_id, "clientSeq": 1}
+            preview = self.a.post(board + "/live/preview", json={
+                **identity, "epoch": epoch, "resource": "md-cells",
+                "recordId": 0, "relations": coords, "field": "value", "value": "pending",
+            })
+            self.assertEqual(preview.status_code, 200, preview.text)
+            restored = self.a.post(f"{board}/snapshots/{snapshot}/restore")
+            self.assertEqual(restored.status_code, 200, restored.text)
+            delayed = self.a.post(board + "/live/commit", json=identity)
+            self.assertEqual(delayed.status_code, 409, delayed.text)
+            after = self.a.get(board).json()["mdtable_cells"]
+            self.assertFalse(any(record["id"] == cell.json()["id"] for record in after))
+
+    def test_login_rate_limit_counts_failed_attempts(self):
+        payload = {"email": "unregistered@example.org", "password": "IncorrectSyntheticPassword"}
+        for _ in range(8):
+            response = self.server.post("/auth/login", json=payload, headers={"Origin": ORIGIN})
+            self.assertEqual(response.status_code, 401)
+        response = self.server.post("/auth/login", json=payload, headers={"Origin": ORIGIN})
+        self.assertEqual(response.status_code, 429)
 
     def test_same_row_independent_fields(self):
         with self.a.websocket_connect("/ws/boards/drink-refill") as socket:

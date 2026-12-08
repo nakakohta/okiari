@@ -1,0 +1,6 @@
+FROM postgres:17.12-alpine3.24@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+RUN apk add --no-cache --upgrade \
+    apk-tools=3.0.11-r0 libapk=3.0.11-r0 \
+    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
+    libffi=3.8.2-r0 libxml2=2.13.9-r5 xz-libs=5.8.5-r0 zstd-libs=1.6.0-r1 zstd=1.6.0-r1

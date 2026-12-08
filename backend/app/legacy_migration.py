@@ -73,6 +73,14 @@ def set_format(conn):
     conn.execute("SET LOCAL search_path TO public")
 
 
+def database_collation(conn):
+    provider, name, version = conn.execute(
+        "SELECT datlocprovider, coalesce(datlocale,datcollate), datcollversion "
+        "FROM pg_database WHERE datname=current_database()"
+    ).fetchone()
+    return {"provider": provider, "name": name, "version": version}
+
+
 def lookup_sequence(conn, table):
     return conn.execute("SELECT pg_get_serial_sequence(%s, 'id')", (f"public.{table}",)).fetchone()[0]
 
@@ -88,10 +96,11 @@ def next_value(conn, table):
 
 def export_bundle(conn, directory):
     secure_directory(directory, create=True)
-    manifest = {"format": 1, "tables": {}}
+    manifest = {"format": 2, "tables": {}}
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         set_format(conn)
+        manifest["collation"] = database_collation(conn)
         for table in TABLES:
             if table == "local_identities":
                 names = IDENTITY_COLUMNS
@@ -162,10 +171,13 @@ def import_bundle(conn, directory, *, dry_run=False):
         raw = handle.read()
     digest = sha256(raw).hexdigest()
     manifest = json.loads(raw)
-    if manifest["format"] != 1 or set(manifest["tables"]) != set(TABLES):
+    if manifest["format"] != 2 or set(manifest["tables"]) != set(TABLES):
         raise RuntimeError("Unexpected manifest format or table list")
     with conn.transaction(force_rollback=dry_run):
         set_format(conn)
+        collation = database_collation(conn)
+        if any(collation[key] != manifest["collation"][key] for key in ("provider", "name")):
+            raise RuntimeError("Destination collation provider or locale differs from the source")
         conn.execute("SELECT pg_advisory_xact_lock(8127, 10)")
         conn.execute("CREATE TABLE IF NOT EXISTS migrations.legacy_import (digest text PRIMARY KEY)")
         previous = conn.execute("SELECT digest FROM migrations.legacy_import").fetchone()
@@ -196,6 +208,8 @@ def import_bundle(conn, directory, *, dry_run=False):
             conn.execute("INSERT INTO migrations.legacy_import VALUES (%s)", (digest,))
         return {
             "tables": len(TABLES),
+            "source_collation_version": manifest["collation"]["version"],
+            "target_collation_version": collation["version"],
             "profiles_requiring_reset": conn.execute(
                 "SELECT count(*) FROM public.app_users u JOIN public.local_identities i USING(id) "
                 "WHERE u.is_active AND i.password_hash IS NULL"

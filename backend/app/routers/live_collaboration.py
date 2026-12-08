@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.core.auth import BusinessEditorUser, CurrentUser, authenticate, cookie_name
 from app.core.errors import bad_request, conflict, forbidden, not_found
-from app.core.postgres import connection_options, execute, lock_access, transaction
+from app.core.postgres import access_revision, connection_options, execute, lock_access, mark_access_change, transaction
 from app.core.repository import repository
 from app.routers.collaborative import (
     BOARD_TABLES, POSTGRES_INTEGER_MAX, _board, _inventory_replace, _meal_drink_cell_row,
@@ -243,6 +243,12 @@ edits = Reservations()
 
 
 def authorize_sessions(digests: list[bytes], store: int | None, *, report: bool, scoped: bool) -> set[bytes]:
+    with transaction():
+        lock_access()
+        return matching_sessions(digests, store, report=report, scoped=scoped)
+
+
+def matching_sessions(digests: list[bytes], store: int | None, *, report: bool, scoped: bool) -> set[bytes]:
     rows = execute(
         "SELECT s.digest FROM app_sessions s JOIN app_users u ON u.id=s.user_id "
         "JOIN local_identities i ON i.id=u.id JOIN app_roles r ON r.id=u.role_id "
@@ -307,6 +313,7 @@ class Hub:
                 clients = self.clients.get(group, set()).copy()
                 if not clients:
                     continue
+                authorization_revision = access_revision()
                 try:
                     allowed = await asyncio.to_thread(
                         authorize_sessions, list({c.digest for c in clients}), store,
@@ -322,7 +329,7 @@ class Hub:
                     if client.digest not in allowed:
                         continue
                     try:
-                        client.queue.put_nowait((message, store, scoped, checked_at))
+                        client.queue.put_nowait((message, store, scoped, checked_at, authorization_revision))
                     except asyncio.QueueFull:
                         client.congested.set()
             if hint:
@@ -335,10 +342,14 @@ class Hub:
                 with psycopg.connect(os.getenv("DATABASE_URL", ""), autocommit=True, connect_timeout=3,
                                      **connection_options()) as listener:
                     listener.execute("LISTEN okiari_changes")
+                    listener.execute("LISTEN okiari_auth_changes")
                     self.submit(None, {"type": "changed"})
                     backoff = 0.25
                     while not stop.is_set():
                         for notice in listener.notifies(timeout=0.5, stop_after=64):
+                            if notice.channel == "okiari_auth_changes":
+                                mark_access_change()
+                                continue
                             event = json.loads(notice.payload)
                             table = event.get("table")
                             if table in REPORT_TABLES and type(event.get("store_id")) is int:
@@ -430,11 +441,11 @@ async def receive_until_closed(websocket: WebSocket):
 async def send_events(websocket: WebSocket, client: Client, report: bool):
     while not client.congested.is_set():
         try:
-            message, store, scoped, checked_at = await asyncio.wait_for(client.queue.get(), timeout=10)
+            message, store, scoped, checked_at, checked_revision = await asyncio.wait_for(client.queue.get(), timeout=10)
         except asyncio.TimeoutError:
-            message, store, scoped, checked_at = {"type": "heartbeat"}, None, False, 0
+            message, store, scoped, checked_at, checked_revision = {"type": "heartbeat"}, None, False, 0, -1
         # Queued deliveries whose batch authorization is no longer fresh are rechecked.
-        if monotonic() - checked_at > DELIVERY_AUTH_TTL:
+        if checked_revision != access_revision() or monotonic() - checked_at > DELIVERY_AUTH_TTL:
             allowed = await asyncio.to_thread(authorize_sessions, [client.digest], store, report=report, scoped=scoped)
             if client.digest not in allowed:
                 if scoped:

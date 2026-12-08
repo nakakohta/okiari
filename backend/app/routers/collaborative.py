@@ -65,6 +65,15 @@ IMMUTABLE_FIELDS = {
     "mf-containers": {"row_id"},
     "m-rows": set(),
 }
+CREATE_REQUIRED_FIELDS = {
+    "d-rows": {"store_id", "scope"},
+    "md-rows": {"floor_group"},
+    "md-columns": {"floor_group"},
+    "md-cells": {"row_id", "column_id"},
+    "mf-rows": {"section_id"},
+    "mf-containers": {"row_id"},
+    "m-rows": {"store_id", "product_id"},
+}
 
 
 class ResourcePayload(BaseModel):
@@ -215,6 +224,8 @@ def _validate_values(resource: str, values: dict[str, Any], *, create: bool) -> 
         raise bad_request(f"Unsupported fields: {', '.join(sorted(unknown))}")
     if not values:
         raise bad_request("No values were supplied")
+    if create and not CREATE_REQUIRED_FIELDS.get(resource, set()).issubset(values):
+        raise bad_request("A required row relationship is missing")
     if not create and any(key in values for key in IMMUTABLE_FIELDS[resource]):
         raise bad_request("Relationship fields cannot be changed")
     if "status" in values and values["status"] not in {"pending", "out_of_stock", "completed"}:

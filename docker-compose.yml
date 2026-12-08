@@ -1,13 +1,17 @@
 services:
   db:
-    image: postgres:17.12
+    image: okiari-postgres-pg:17.12-r1
+    build:
+      context: ./infra
+      dockerfile: Dockerfile.postgres
     environment:
       POSTGRES_DB: okiari
       POSTGRES_USER: okiari_owner
+      POSTGRES_INITDB_ARGS: --locale-provider=icu --icu-locale=en-US --locale=C.UTF-8 --encoding=UTF8
       POSTGRES_PASSWORD: ${DEV_DB_OWNER_PASSWORD:?Set DEV_DB_OWNER_PASSWORD}
     networks: [database]
     volumes:
-      - postgres17_dev_data:/var/lib/postgresql/data
+      - postgres17_alpine_dev_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U okiari_owner -d okiari"]
       interval: 3s
@@ -42,15 +46,22 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
     networks: [default, database]
 
   frontend:
     build: ./frontend
     environment:
       OKIARI_PROXY_TARGET: http://backend:8000
-    depends_on: [backend]
+    depends_on:
+      backend:
+        condition: service_healthy
     ports:
-      - "${DEV_BIND_ADDRESS:-127.0.0.1}:5173:5173"
+      - "${DEV_BIND_ADDRESS:-127.0.0.1}:${DEV_PORT:-5173}:5173"
     volumes:
       - ./frontend/src:/app/src
       - ./frontend/public:/app/public
@@ -61,4 +72,4 @@ networks:
     internal: true
 
 volumes:
-  postgres17_dev_data:
+  postgres17_alpine_dev_data:

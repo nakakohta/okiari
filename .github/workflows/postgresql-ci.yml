@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17.12
+        image: postgres:17.12-alpine3.24
         env:
           POSTGRES_USER: okiari_owner
           POSTGRES_PASSWORD: ci-synthetic-fixture-db-owner

@@ -18,10 +18,12 @@ failed() {
 trap failed ERR
 
 # A build failure exits here while running containers keep serving.
-"${compose[@]}" build migrate frontend
+"${compose[@]}" build db migrate frontend
 "${compose[@]}" up -d --wait db
 "${compose[@]}" run --rm --no-deps migrate
 "${compose[@]}" up -d --wait --wait-timeout 90 --no-build backend frontend
-curl --fail --silent --show-error --retry 5 --max-time 5 "http://127.0.0.1:${APP_PORT:-8080}/api/ready"
+upstream=$("${compose[@]}" port frontend 8080)
+[[ $upstream =~ ^127\.0\.0\.1:[0-9]+$ ]]
+curl --fail --silent --show-error --retry 5 --max-time 5 "http://$upstream/api/ready"
 printf '\nGit revision %s\n' "$2"
 docker image inspect --format '{{.Id}} {{index .RepoTags 0}}' "okiari-backend-pg:$2" "okiari-frontend-pg:$2"

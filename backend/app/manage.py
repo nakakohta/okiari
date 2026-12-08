@@ -13,7 +13,7 @@ from app.core.passwords import hash_password
 from app.core.postgres import connection_options
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
-SQL_FILES = ("001_schema.sql", "002_runtime.sql")
+SQL_FILES = ("001_schema.sql", "002_runtime.sql", "004_reset_temporary_access.sql", "005_notify_access_changes.sql")
 
 
 def migrate(conn) -> None:
@@ -53,6 +53,12 @@ def configure_runtime_role(conn) -> None:
         raise RuntimeError("Application role must be separate from the migration owner")
     if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (username,)).fetchone():
         conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(role, sql.Literal(password)))
+    if conn.execute(
+        "SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.member WHERE r.rolname=%s "
+        "UNION SELECT 1 FROM pg_database WHERE datname=current_database() AND pg_get_userbyid(datdba)=%s",
+        (username, username),
+    ).fetchone():
+        raise RuntimeError("Application role has memberships or owns the database")
     conn.execute(sql.SQL(
         "ALTER ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION "
         "NOBYPASSRLS PASSWORD {}"
@@ -95,8 +101,14 @@ def seed(conn, demo: bool) -> None:
 
 
 def bootstrap_admin(conn, email: str, display_name: str, password: str) -> None:
+    from email_validator import validate_email
+
     if len(password) < 12 or len(password) > 128:
         raise ValueError("Password must contain 12 to 128 characters")
+    email = validate_email(email, check_deliverability=False).normalized.lower()
+    display_name = display_name.strip()
+    if not 1 <= len(display_name) <= 255:
+        raise ValueError("Display name must contain 1 to 255 characters")
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(8127, 0)")
         if conn.execute("SELECT 1 FROM app_users LIMIT 1").fetchone():
@@ -109,7 +121,7 @@ def bootstrap_admin(conn, email: str, display_name: str, password: str) -> None:
         ).fetchone()[0]
         conn.execute(
             "INSERT INTO app_users (id,email,display_name,role_id) VALUES (%s,%s,%s,%s)",
-            (user_id, email.strip().lower(), display_name, role_id[0]),
+            (user_id, email, display_name, role_id[0]),
         )
 
 

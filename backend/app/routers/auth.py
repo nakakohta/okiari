@@ -44,7 +44,7 @@ def get_auth_me(current_user: AuthenticatedUser) -> MeResponse:
 def login_limit(email: str, ip: str) -> bool:
     # Fixed 5-minute windows increment even when authentication fails.
     # Check the IP before allocating an account bucket.
-    for scope, value, limit in (("ip", ip, 30), ("account", email, 8)):
+    for scope, value, limit in (("ip", ip, 120), ("account", email, 8)):
         key = sha256(f"{scope}:{value}".encode()).digest()
         count = execute(
             "INSERT INTO login_attempts (bucket, window_start, attempts) "
@@ -82,7 +82,8 @@ def login(payload: Login, request: Request, response: Response) -> Response:
     lock_access()
     rows = execute(
         "SELECT u.id, i.password_hash FROM app_users u JOIN local_identities i ON i.id = u.id "
-        "WHERE lower(u.email) = %s AND u.is_active ORDER BY u.id LIMIT 1",
+        "WHERE lower(u.email) = %s AND u.is_active "
+        "AND (NOT i.must_change_password OR i.password_reset_expires_at > now()) ORDER BY u.id LIMIT 1",
         (email,),
     )
     password = payload.password.get_secret_value()
@@ -123,7 +124,8 @@ def change_password(payload: PasswordChange, current_user: AuthenticatedUser, re
     stored = execute("SELECT password_hash FROM local_identities WHERE id = %s", (user_id,))[0]["password_hash"]
     if not verify_password(payload.current_password.get_secret_value(), stored)[0]:
         raise unauthorized()
-    execute("UPDATE local_identities SET password_hash = %s, must_change_password = false WHERE id = %s",
+    execute("UPDATE local_identities SET password_hash = %s, must_change_password = false, "
+            "password_reset_expires_at = NULL WHERE id = %s",
             (hash_password(payload.new_password.get_secret_value()), user_id))
     revoke_user_sessions(user_id)
     issue_session(response, user_id)

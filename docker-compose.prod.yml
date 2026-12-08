@@ -6,14 +6,18 @@ x-log: &log
 
 services:
   db:
-    image: postgres:17.12
+    image: okiari-postgres-pg:17.12-r1
+    build:
+      context: ./infra
+      dockerfile: Dockerfile.postgres
     environment:
       POSTGRES_DB: okiari
       POSTGRES_USER: okiari_owner
+      POSTGRES_INITDB_ARGS: --locale-provider=icu --icu-locale=en-US --locale=C.UTF-8 --encoding=UTF8
       POSTGRES_PASSWORD_FILE: /run/secrets/db_owner
     secrets: [db_owner]
     volumes:
-      - postgres17_data:/var/lib/postgresql/data
+      - postgres17_alpine_data:/var/lib/postgresql/data
     networks: [database]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U okiari_owner -d okiari"]
@@ -99,7 +103,7 @@ networks:
     internal: true
 
 volumes:
-  postgres17_data:
+  postgres17_alpine_data:
 
 secrets:
   db_owner:

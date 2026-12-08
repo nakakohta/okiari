@@ -208,7 +208,8 @@ def update_user_status(user_id: UUID, payload: UserStatusUpdate, current_user: A
 @router.post("/{user_id}/password-reset", status_code=204)
 def reset_password(user_id: UUID, payload: AdminPasswordReset, current_user: AdminUser) -> None:
     require_user_profile(str(user_id))
-    execute("UPDATE local_identities SET password_hash = %s, must_change_password = true WHERE id = %s",
+    execute("UPDATE local_identities SET password_hash = %s, must_change_password = true, "
+            "password_reset_expires_at = now() + interval '24 hours' WHERE id = %s",
             (hash_password(payload.password.get_secret_value()), user_id))
     revoke_user_sessions(str(user_id))
     write_audit_log(actor_user_id=current_user.auth_user_id, target_table="app_users",

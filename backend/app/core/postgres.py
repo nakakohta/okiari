@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -17,6 +18,8 @@ def connection_options() -> dict:
 
 
 pool: ConnectionPool | None = None
+_access_revision = 0
+_access_revision_lock = Lock()
 
 
 class Transaction:
@@ -100,8 +103,20 @@ def lock_access(*, exclusive: bool = False) -> None:
     # Permissions/session changes and authorized operations use the same lock order.
     if exclusive:
         execute("SELECT pg_advisory_xact_lock(8127, 0)")
+        mark_access_change()
     else:
         execute("SELECT pg_advisory_xact_lock_shared(8127, 0)")
+
+
+def access_revision() -> int:
+    with _access_revision_lock:
+        return _access_revision
+
+
+def mark_access_change() -> None:
+    global _access_revision
+    with _access_revision_lock:
+        _access_revision += 1
 
 
 def lock_board(board: str, *, exclusive: bool = True) -> None:

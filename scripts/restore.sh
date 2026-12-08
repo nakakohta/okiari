@@ -11,4 +11,5 @@ compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "${OKI
 "${compose[@]}" exec -T db createdb -U okiari_owner "$3"
 age --decrypt --identity "$2" "$1" |
     "${compose[@]}" exec -T db pg_restore -U okiari_owner --dbname "$3" --single-transaction --exit-on-error --no-privileges
+"${compose[@]}" exec -T db psql -X -v ON_ERROR_STOP=1 -U okiari_owner -d "$3" -c "DELETE FROM app_sessions"
 printf 'Restored into %s. Reapply runtime grants before isolated smoke tests.\n' "$3"
