@@ -12,7 +12,8 @@ Docker Compose では `.env.example` をルートの `.env` にコピーして�
 | `VITE_SUPABASE_PUBLISHABLE_KEY` | ブラウザ公開用の publishable key |
 | `SUPABASE_URL` | FastAPI から接続する Supabase プロジェクト URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | FastAPI 専用の秘密鍵。ブラウザには公開しない |
-| `VITE_API_BASE_URL` | 開発時に API が別のホストにある場合の URL。省略時は同じホストの 18000 番ポートを使用 |
+| `VITE_API_BASE_URL` | 開発時に API が別のホストにある場合の URL。省略時は同じホストの 18000 番ポートを使用。本番用 Compose は同一オリジンの `/api` を使用 |
+| `POSTGRES_PASSWORD` | 開発用 Compose のローカル PostgreSQL を初期化するパスワード |
 | `CORS_ORIGINS` | 開発時に許可する画面の URL。カンマ区切り |
 
 Supabase には `supabase/migrations` のマイグレーションを適用してください。`.env` は Git に含めないでください。
@@ -42,19 +43,35 @@ Docker Compose で開発する場合は、ルートの `.env` を用意して次
 docker compose up --build
 ```
 
-画面は `http://localhost:5173`、API ヘルスチェックは `http://localhost:18000/health` です。Compose のフロントエンドはルート `.env` の公開用 `VITE_*` 変数だけを受け取り、バックエンドは Supabase のサーバ用変数を受け取ります。
+開発用 Compose では `POSTGRES_PASSWORD` に開発用のパスワードを設定します。画面は `http://localhost:5173`、API ヘルスチェックは `http://localhost:18000/health` です。PostgreSQL の `5432` 番ポートも同じホスト内で利用できます。LAN 内の端末で開発中の画面を試す場合は、その LAN 内でのみ使うホストの IP を `DEV_BIND_ADDRESS` に設定できます。
 
-## Docker Compose による配信
+## レンタルサーバーへの配信
 
-Docker Compose の本番用設定は、通常の Vite 静的ビルドを Nginx で配信し、API と WebSocket を FastAPI に転送します。Supabase は引き続き外部サービスとして必要です。ルートの `.env` に上記の値を設定し、次を実行します。
+Docker Engine と Docker Compose 2.24.4 以降が使える Ubuntu VPS が対象です。リポジトリ直下の `.env` に Supabase の設定を入れ、必要なマイグレーションを適用します。
+
+新規に HTTPS で公開する場合は、ドメインの DNS を VPS に向け、TCP 80・443 番を開けます。両ポートが空いている状態で次を実行すると、Caddy が TLS 証明書を取得・更新します。
 
 ```sh
-docker compose --env-file .env -f docker-compose.prod.yml up --build -d
+sudo bash deploy-rental-server.sh app.example.com
 ```
 
-画面は `http://localhost:8080`、ヘルスチェックは `http://localhost:8080/health` です。公開時は HTTPS 対応のリバースプロキシを前段に置き、必要なら `APP_PORT` で公開ポートを変更してください。フロントエンドの Supabase URL と publishable key はビルド時に埋め込まれるため、変更後は再ビルドします。`SUPABASE_SERVICE_ROLE_KEY` はバックエンドの実行環境だけに渡されます。
+既存の Caddy で HTTPS を公開している VPS では、既存の URL と TLS 設定を使い、次のコマンドで本番用アプリを起動します。
+
+```sh
+sudo bash deploy-rental-server.sh --existing-proxy
+```
+
+起動後、VPS 内で `http://127.0.0.1:8080/api/health` を確認します。Caddy がホストネットワークを使用している構成では、サイトブロックの転送先を `reverse_proxy 127.0.0.1:8080` に統一します。`/api` を含むパスと WebSocket は本番用 Nginx が処理します。開発サーバーの `5173` と FastAPI の `18000` に分けて転送していた場合は、その転送ルールをこの1行に差し替えます。
+
+切り替え後は、証明書検証を有効にした状態で `https://公開ホスト/api/health` とログイン後の画面を確認します。旧コンテナの所属プロジェクトとポート割当を確認し、不要になった `5173`、`18000`、`5432` の公開を停止します。ローカル PostgreSQL を使用していた場合は、停止やパスワード変更の前に利用先とバックアップを確認します。既存の DB ボリュームのパスワードは、`.env` の変更だけでは切り替わりません。
+
+更新時はソースを更新し、初回と同じコマンドを再実行します。
+
+フロントエンドの Supabase URL と publishable key を変更した場合は再ビルドします。`SUPABASE_SERVICE_ROLE_KEY` はバックエンドの実行環境だけに渡されます。
 
 Nginx 以外の静的ホスティングを使う場合は `npm run build` で生成される `frontend/dist` を配信します。Vue Router の画面パスを `index.html` にフォールバックさせ、API と `/ws/` を FastAPI に転送してください。API が別のオリジンにある場合は、ビルド時に `VITE_API_BASE_URL` を FastAPI の公開 URL に設定します。
+
+共同編集を更新する際は、新しい FastAPI とフロントエンドを、Supabase の Realtime 送信制限・ドリンク補充の店舗別購読マイグレーションと同じリリースで反映してください。Edge Functions を公開している環境では `private-workspace-api` も更新してください。
 
 ## 検証
 

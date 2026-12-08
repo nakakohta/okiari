@@ -6,7 +6,6 @@ import MFTable from '@/components/RestockTable/MFTable.vue'
 import { provideLiveBoard } from '@/composables/useLiveBoard'
 import { useRealtimeBoard } from '@/composables/useRealtimeBoard'
 import { boardService, mastersService } from '@/lib/services'
-import { mergeBoardChange } from '@/lib/boardRealtime'
 import { compareBoardOrder, moveBoardRecord, nextBoardOrder } from '@/lib/boardOrder'
 import { useAuthStore } from '@/stores/auth'
 import type { MealFoodBoardData, MFTableSection, Store } from '@/lib/types'
@@ -22,10 +21,11 @@ const availableStores = computed(() => stores.value.filter((store) => store.is_a
 const draggableId = ref<number | null>(null)
 
 async function load(silent = false) {
+  const version = snapshotVersion()
   if (!silent) loading.value = true
   try {
     const [board, storeData] = await Promise.all([boardService.mealFood(), mastersService.stores()])
-    data.value = board; stores.value = storeData; errorMessage.value = ''
+    acceptSnapshot(board, version); stores.value = storeData; errorMessage.value = ''
   } catch { errorMessage.value = '食数報告（フード）を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
 }
@@ -33,7 +33,10 @@ async function load(silent = false) {
 async function addSection() {
   const store = availableStores.value.find((item) => auth.canEditStore(item.id))
   if (!store) { errorMessage.value = '編集できる売店がありません。'; return }
-  try { await boardService.create('meal-food', 'mf-sections', { store_id: store.id, store_name: store.name, sort_order: nextBoardOrder(sections.value) }); await load(true) }
+  try {
+    const created = await boardService.create<MFTableSection>('meal-food', 'mf-sections', { store_id: store.id, store_name: store.name, sort_order: nextBoardOrder(sections.value) })
+    if (!acceptCreated('mftable_sections', created)) await load(true)
+  }
   catch { errorMessage.value = '売店セクションを追加できませんでした。' }
 }
 async function changeStore(section: MFTableSection, event: Event) {
@@ -63,9 +66,7 @@ async function drop(targetId: number) {
   catch { errorMessage.value = '売店の並び順を保存できませんでした。' }
 }
 const live = provideLiveBoard('meal-food', () => load(true))
-const { realtimeState } = useRealtimeBoard('meal-food', () => load(true), (change) => (
-  data.value ? mergeBoardChange(data.value as MealFoodBoardData & Record<string, unknown>, change, live.reconcile) : false
-))
+const { realtimeState, acceptSnapshot, acceptCreated, snapshotVersion } = useRealtimeBoard('meal-food', data, live.reconcile)
 onMounted(load)
 </script>
 

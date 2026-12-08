@@ -166,6 +166,10 @@ export type BoardResource =
   | 'm-rows'
 
 export const boardService = {
+  async sync<T>(board: BoardKey, afterRevision?: number, afterScope?: string) {
+    const result = await api.get<T>(`/boards/${board}`, { params: { after_revision: afterRevision, after_scope: afterScope } })
+    return result.status === 204 ? null : result.data
+  },
   async drink() {
     const { data } = await api.get<DrinkBoardData>('/boards/drink-refill')
     return data
@@ -189,6 +193,9 @@ export const boardService = {
   async update<T>(board: BoardKey, resource: BoardResource, id: number, values: Record<string, unknown>) {
     const { data } = await api.patch<T>(`/boards/${board}/${resource}/${id}`, { values })
     return data
+  },
+  async preview(board: BoardKey, payload: object) {
+    await api.post(`/boards/${board}/live/preview`, payload)
   },
   async remove(board: BoardKey, resource: BoardResource, id: number) {
     await api.delete(`/boards/${board}/${resource}/${id}`)

@@ -10,12 +10,14 @@ type AutosaveErrorHandler = (willRetry: boolean) => void
 interface AutosaveOptions {
   delayMs?: number
   onError?: AutosaveErrorHandler
+  onRecovered?: () => void
 }
 
 interface AutosaveEntry {
   attempt: number
   generation: number
   onError?: AutosaveErrorHandler
+  onRecovered?: () => void
   run: () => Promise<unknown>
   timer: ReturnType<typeof setTimeout> | null
 }
@@ -39,6 +41,7 @@ export function normalizePostgresInteger(value: unknown) {
 
 export function createAutosaveQueue() {
   const entries = new Map<string, AutosaveEntry>()
+  const running = new Set<string>()
   let nextGeneration = 0
   let stopped = false
 
@@ -46,16 +49,21 @@ export function createAutosaveQueue() {
     const entry = entries.get(key)
     if (!entry || entry.generation !== generation) return
     entry.timer = null
+    if (running.has(key)) return
+    running.add(key)
 
     try {
       await entry.run()
-      if (entries.get(key)?.generation === generation) entries.delete(key)
+      if (entries.get(key)?.generation === generation) {
+        entries.delete(key)
+        if (!stopped && entry.attempt > 0) entry.onRecovered?.()
+      }
     } catch (error) {
       const current = entries.get(key)
       if (!current || current.generation !== generation) return
 
       const willRetry = !stopped && isRetryable(error) && current.attempt < MAX_RETRIES
-      if (current.attempt === 0 || !willRetry) current.onError?.(willRetry)
+      if (!stopped && (current.attempt === 0 || !willRetry)) current.onError?.(willRetry)
 
       if (!willRetry) {
         entries.delete(key)
@@ -65,6 +73,10 @@ export function createAutosaveQueue() {
       const delay = retryDelay(current.attempt)
       current.attempt += 1
       current.timer = setTimeout(() => void execute(key, generation), delay)
+    } finally {
+      running.delete(key)
+      const next = entries.get(key)
+      if (next && next.generation !== generation && next.timer === null) void execute(key, next.generation)
     }
   }
 
@@ -78,6 +90,7 @@ export function createAutosaveQueue() {
       attempt: 0,
       generation,
       onError: options.onError,
+      onRecovered: options.onRecovered,
       run,
       timer: null,
     }
@@ -114,10 +127,11 @@ export function createAutosaveQueue() {
 
   function stop() {
     stopped = true
-    for (const entry of entries.values()) {
+    for (const [key, entry] of entries) {
+      if (running.has(key) && entry.timer === null) continue
       if (entry.timer) clearTimeout(entry.timer)
+      entries.delete(key)
     }
-    entries.clear()
   }
 
   return {

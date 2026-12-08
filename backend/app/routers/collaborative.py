@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from pydantic import BaseModel, Field
 
 from app.core.auth import AuthenticatedUser, BusinessEditorUser
@@ -53,6 +53,7 @@ WRITE_FIELDS: dict[str, set[str]] = {
 
 SOFT_DELETE_RESOURCES = {"d-rows", "md-rows", "md-columns", "mf-sections", "mf-rows", "mf-containers", "m-rows"}
 POSTGRES_INTEGER_MAX = 2_147_483_647
+BOARD_STORE_FIELDS = {"mf-sections": "store_id", "m-rows": "store_id", "md-rows": "booth"}
 IMMUTABLE_FIELDS = {
     "d-rows": {"store_id", "scope"},
     "md-rows": {"floor_group"},
@@ -122,33 +123,66 @@ def _row(table: str, row_id: int) -> dict:
     return data
 
 
-def _active_rows(table: str, board_id: int) -> list[dict]:
+def _active_rows(table: str, board_id: int, store_ids: list[int] | None = None) -> list[dict]:
+    if store_ids == []:
+        return []
     query = supabase.table(table).select("*").eq("board_id", board_id)
+    if store_ids is not None:
+        query = query.in_("store_id", store_ids)
     if table != "mdtable_cells" and table not in {"dtable_locks", "mdtable_locks"}:
         query = query.is_("deleted_at", "null")
     if table not in {"mdtable_cells", "dtable_locks", "mdtable_locks"}:
         query = query.order("sort_order")
-    response = query.order("id").execute()
-    return getattr(response, "data", None) or []
+    query = query.order("id")
+    if table != "mdtable_cells":
+        return getattr(query.execute(), "data", None) or []
+    cells = []
+    page_size = 500
+    offset = 0
+    while True:
+        page = getattr(query.range(offset, offset + page_size - 1).execute(), "data", None) or []
+        cells.extend(page)
+        if len(page) < page_size:
+            return cells
+        offset += page_size
 
 
-def _allowed_store_ids(current_user: AuthenticatedUser) -> list[int] | None:
+def _meal_drink_cell_row(board_id: int, values: dict) -> dict:
+    row_id, column_id = (values.get(key) for key in ("row_id", "column_id"))
+    if any(type(id_) is not int or id_ <= 0 for id_ in (row_id, column_id)):
+        raise bad_request("Meal drink cell coordinates are required")
+    row = _row("mdtable_rows", row_id)
+    column = _row("mdtable_columns", column_id)
+    if any(item["board_id"] != board_id or item.get("deleted_at") for item in (row, column)):
+        raise not_found("Row or column not found")
+    if row["floor_group"] != column["floor_group"]:
+        raise bad_request("Row and column must share a floor")
+    return row
+
+
+def _allowed_store_ids(
+    current_user: AuthenticatedUser, *, edit: bool = True, require_view: bool = False,
+) -> list[int] | None:
     if current_user.role_code in {"admin", "leader"}:
         return None
-    response = (
+    query = (
         supabase.table("user_store_assignments")
         .select("store_id")
         .eq("user_id", current_user.auth_user_id)
-        .eq("can_edit", True)
-        .execute()
+        .eq("can_edit" if edit else "can_view", True)
     )
+    if edit and require_view:
+        query = query.eq("can_view", True)
+    response = query.execute()
     return [int(item["store_id"]) for item in (getattr(response, "data", None) or [])]
 
 
-def _require_store_edit(current_user: AuthenticatedUser, store_id: int | None) -> None:
+def _require_store_edit(
+    current_user: AuthenticatedUser, store_id: int | None, *, require_view: bool = False,
+) -> None:
     if current_user.role_code in {"admin", "leader"}:
         return
-    allowed = _allowed_store_ids(current_user)
+    allowed = _allowed_store_ids(current_user, require_view=require_view)
     if store_id is None or allowed is None or store_id not in allowed:
         raise forbidden("Assigned store edit permission is required")
 
@@ -158,7 +192,7 @@ def _section_store(section_id: int) -> int | None:
     return int(section["store_id"]) if section.get("store_id") is not None else None
 
 
-def _resource_store(resource: str, values: dict, existing: dict | None = None) -> int | None:
+def _resource_store(resource: str, values: dict, existing: dict | None = None, *, cell_row: dict | None = None) -> int | None:
     source = {**(existing or {}), **values}
     if resource in {"d-rows", "mf-sections", "m-rows"}:
         value = source.get("store_id")
@@ -170,7 +204,7 @@ def _resource_store(resource: str, values: dict, existing: dict | None = None) -
         return _section_store(int(row["section_id"]))
     if resource in {"md-rows", "md-cells"}:
         if resource == "md-cells":
-            row = _row("mdtable_rows", int(source["row_id"]))
+            row = cell_row if cell_row is not None else _row("mdtable_rows", int(source["row_id"]))
         else:
             row = source
         booth = "その他" if row.get("booth") == "その他" else row.get("booth")
@@ -202,12 +236,23 @@ def _validate_values(resource: str, values: dict[str, Any], *, create: bool) -> 
     return values
 
 
-def _require_write(current_user: AuthenticatedUser, resource: str, values: dict, existing: dict | None = None) -> None:
+def _require_write(
+    current_user: AuthenticatedUser, resource: str, values: dict, existing: dict | None = None,
+    *, cell_row: dict | None = None,
+) -> None:
+    if resource == "md-cells" and cell_row is not None and current_user.role_code in {"admin", "leader"}:
+        return
     if current_user.role_code == "viewer":
         raise forbidden()
     if resource == "md-columns" and current_user.role_code == "sub_leader":
         raise forbidden("Only admin or leader can change table structure")
-    _require_store_edit(current_user, _resource_store(resource, values, existing))
+    store_id = _resource_store(resource, values, existing, cell_row=cell_row)
+    store_field = BOARD_STORE_FIELDS.get(resource)
+    if existing and store_field and store_field in values and values[store_field] != existing.get(store_field):
+        original_store_id = _resource_store(resource, {}, existing)
+        if original_store_id is not None and original_store_id != store_id:
+            _require_store_edit(current_user, original_store_id)
+    _require_store_edit(current_user, store_id, require_view=resource == "d-rows")
     if current_user.role_code == "sub_leader" and existing:
         if resource == "d-rows":
             field_to_column = {"item_name": "name", "max_quantity": "max_quantity", "requested_quantity": "requested_quantity", "note": "note", "status": "status"}
@@ -261,13 +306,22 @@ def _inventory_replace(row: dict, user_id: str) -> None:
         supabase.table("inventories").insert({"store_id": row["store_id"], "product_id": row["product_id"], **payload}).execute()
 
 
-@router.get("/{key}")
-def read_board(key: str, _: AuthenticatedUser) -> dict:
+@router.get("/{key}", response_model=None)
+def read_board(
+    key: str, current_user: AuthenticatedUser, after_revision: int | None = None, after_scope: str | None = None,
+) -> dict | Response:
     board = _board(key)
-    return {
+    store_ids = _allowed_store_ids(current_user, edit=False) if key == "drink-refill" else None
+    scope = None if store_ids is None else ",".join(str(id_) for id_ in sorted(store_ids))
+    if after_revision == board["revision"] and after_scope == scope:
+        return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
+    snapshot = {
         "board": board,
-        **{table: _active_rows(table, int(board["id"])) for table in BOARD_TABLES[key]},
+        **{table: _active_rows(table, int(board["id"]), store_ids) for table in BOARD_TABLES[key]},
     }
+    if scope is not None:
+        snapshot["store_scope"] = scope
+    return snapshot
 
 
 @router.post("/{key}/{resource}", status_code=201)
@@ -277,9 +331,16 @@ def create_resource(key: str, resource: str, payload: ResourcePayload, current_u
     values = _validate_values(resource, payload.values, create=True)
     if resource in {"md-rows", "md-columns"} and current_user.role_code == "sub_leader":
         raise forbidden("Only admin or leader can change table structure")
-    _require_write(current_user, resource, values)
-    values.update({"board_id": board["id"], "created_by": current_user.auth_user_id, "updated_by": current_user.auth_user_id})
-    created = response_single(supabase.table(table).insert(values).select("*").execute(), "Row could not be created")
+    if resource == "md-cells":
+        cell_row = _meal_drink_cell_row(board["id"], values)
+        _require_write(current_user, resource, values, cell_row=cell_row)
+        values.update({"board_id": board["id"], "updated_by": current_user.auth_user_id, "updated_at": _now()})
+        query = supabase.table(table).upsert(values, on_conflict="row_id,column_id")
+    else:
+        _require_write(current_user, resource, values)
+        values.update({"board_id": board["id"], "created_by": current_user.auth_user_id, "updated_by": current_user.auth_user_id})
+        query = supabase.table(table).insert(values)
+    created = response_single(query.select("*").execute(), "Row could not be created")
     if resource == "m-rows":
         _inventory_replace(created, current_user.auth_user_id)
     return created
@@ -293,9 +354,18 @@ def update_resource(key: str, resource: str, row_id: int, payload: ResourcePaylo
     if int(existing["board_id"]) != int(board["id"]) or existing.get("deleted_at"):
         raise not_found("Row not found")
     values = _validate_values(resource, payload.values, create=False)
-    _require_write(current_user, resource, values, existing)
+    if resource == "md-cells":
+        cell_row = _meal_drink_cell_row(board["id"], existing)
+        _require_write(current_user, resource, values, existing, cell_row=cell_row)
+    else:
+        _require_write(current_user, resource, values, existing)
     values.update({"updated_by": current_user.auth_user_id, "updated_at": _now()})
-    updated = response_single(supabase.table(table).update(values).eq("id", row_id).select("*").execute(), "Row could not be updated")
+    query = supabase.table(table).update(values).eq("id", row_id)
+    store_field = BOARD_STORE_FIELDS.get(resource)
+    if store_field and current_user.role_code == "sub_leader":
+        original = existing[store_field]
+        query = query.is_(store_field, "null") if original is None else query.eq(store_field, original)
+    updated = response_single(query.select("*").execute(), "Row could not be updated")
     if resource == "m-rows":
         _inventory_replace(updated, current_user.auth_user_id)
     if {"is_confirmed", "store_id", "booth"} & set(payload.values):

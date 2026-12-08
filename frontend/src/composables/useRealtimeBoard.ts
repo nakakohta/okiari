@@ -1,56 +1,108 @@
-import { onMounted, onUnmounted, ref } from 'vue'
-import type { RealtimeChannel } from '@supabase/supabase-js'
-import { supabase } from '@/lib/supabase'
-import type { BoardKey } from '@/lib/services'
-import type { BoardChange } from '@/lib/boardRealtime'
-import type { RealtimeConnectionState } from '@/composables/useRealtimeRefresh'
+import { inject, onMounted, onUnmounted, provide, ref, type InjectionKey, type Ref } from 'vue'
+import { boardService, type BoardKey } from '@/lib/services'
+import { insertCreatedBoardRecord, mergeBoardChange, reconcileBoardSnapshot, type BoardChange } from '@/lib/boardRealtime'
+import type { SharedBoard } from '@/lib/types'
+import type { RealtimeConnectionState } from './useRealtimeRefresh'
+import { useBoardChannels } from './useBoardChannels'
 
-export function useRealtimeBoard(
+const createdRecordKey: InjectionKey<(table: string, record: { id: number }) => boolean> = Symbol('created-board-record')
+
+export function useCreatedBoardRecord() {
+  return inject(createdRecordKey, null)
+}
+
+export function useRealtimeBoard<T extends { board: SharedBoard; store_scope?: string }>(
   board: BoardKey,
-  refresh: () => Promise<void> | void,
-  applyChange?: (change: BoardChange) => boolean | void,
+  data: Ref<T | null>,
+  reconcile: (change: BoardChange) => void,
+  viewStores?: () => number[],
 ) {
   const realtimeState = ref<RealtimeConnectionState>('connecting')
-  let channel: RealtimeChannel | null = null
-  let timer: ReturnType<typeof setTimeout> | null = null
-  let subscribedOnce = false
+  let snapshotRevision: number | undefined
+  let snapshotScope: string | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let urgent = false
+  let syncing = false
+  let refreshRequested = false
+  let creationVersion = 0
+  let disposed = false
 
-  function scheduleRefresh() {
-    if (timer) clearTimeout(timer)
-    timer = setTimeout(() => {
-      timer = null
-      void refresh()
-    }, 250)
+  function acceptSnapshot(fresh: T, version = creationVersion) {
+    if (disposed || version !== creationVersion) return
+    const current = data.value
+    // A response started before a Realtime event may arrive after that event.
+    if (current && fresh.board.revision < current.board.revision) return
+    if (current) reconcileBoardSnapshot(current, fresh, reconcile)
+    data.value = fresh
+    snapshotRevision = fresh.board.revision
+    snapshotScope = fresh.store_scope
   }
 
-  onMounted(async () => {
-    const { data } = await supabase.auth.getSession()
-    if (data.session?.access_token) await supabase.realtime.setAuth(data.session.access_token)
-    channel = supabase
-      .channel(`board:${board}`, { config: { private: true } })
-      .on('broadcast', { event: 'changed' }, (message) => {
-        const change = message.payload as BoardChange | undefined
-        if (change && applyChange && applyChange(change) !== false) return
-        scheduleRefresh()
-      })
-      .subscribe((status, error) => {
-        if (status === 'SUBSCRIBED') {
-          realtimeState.value = 'connected'
-          if (subscribedOnce) void refresh()
-          subscribedOnce = true
-        }
-        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          realtimeState.value = 'error'
-          console.error(`Realtime subscription failed for ${board}`, error)
-        } else if (status === 'CLOSED') realtimeState.value = 'closed'
-      })
-  })
+  function scheduleSync(delay: number) {
+    clearTimeout(timer)
+    urgent = delay === 250
+    timer = setTimeout(() => {
+      urgent = false
+      void sync()
+    }, delay)
+  }
 
+  async function sync() {
+    if (disposed || document.visibilityState === 'hidden') return
+    if (syncing) { refreshRequested = true; return }
+    syncing = true
+    const version = creationVersion
+    try {
+      // Request from the last full snapshot so a newer event for another row
+      // cannot hide a notification that was missed in between.
+      const fresh = await boardService.sync<T>(board, snapshotRevision, snapshotScope)
+      if (fresh) acceptSnapshot(fresh, version)
+    } catch {
+      // Keep displaying the last successful snapshot during an outage.
+    } finally {
+      syncing = false
+      if (!disposed) scheduleSync(refreshRequested ? 250 : realtimeState.value === 'connected' ? 8_000 : 4_000)
+      refreshRequested = false
+    }
+  }
+
+  function requestSync() {
+    if (syncing) refreshRequested = true
+    else if (!urgent) scheduleSync(250)
+  }
+
+  function acceptCreated(table: string, record: { id: number }) {
+    if (disposed || !data.value) return false
+    const inserted = insertCreatedBoardRecord(data.value, table, record)
+    if (inserted === undefined) return false
+    if (inserted) {
+      creationVersion++
+      requestSync()
+    }
+    return true
+  }
+
+  provide(createdRecordKey, acceptCreated)
+
+  useBoardChannels(board, 'changed', (payload) => {
+    const change = payload as BoardChange | undefined
+    if (change && data.value && mergeBoardChange(data.value, change, reconcile)) return
+    requestSync()
+  }, (state) => {
+    realtimeState.value = state
+    requestSync()
+  }, viewStores)
+
+  onMounted(() => {
+    scheduleSync(5_000)
+    document.addEventListener('visibilitychange', requestSync)
+  })
   onUnmounted(() => {
-    if (timer) clearTimeout(timer)
-    if (channel) void supabase.removeChannel(channel)
+    disposed = true
+    clearTimeout(timer)
+    document.removeEventListener('visibilitychange', requestSync)
     realtimeState.value = 'closed'
   })
 
-  return { realtimeState }
+  return { realtimeState, acceptSnapshot, acceptCreated, snapshotVersion: () => creationVersion }
 }

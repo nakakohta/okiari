@@ -6,7 +6,6 @@ import MDTable from '@/components/RestockTable/MDTable.vue'
 import { provideLiveBoard } from '@/composables/useLiveBoard'
 import { useRealtimeBoard } from '@/composables/useRealtimeBoard'
 import { boardService, mastersService } from '@/lib/services'
-import { mergeBoardChange } from '@/lib/boardRealtime'
 import { useAuthStore } from '@/stores/auth'
 import type { MealDrinkBoardData, Store } from '@/lib/types'
 
@@ -22,10 +21,11 @@ const groups = [
 ]
 
 async function load(silent = false) {
+  const version = snapshotVersion()
   if (!silent) loading.value = true
   try {
     const [board, storeData] = await Promise.all([boardService.mealDrink(), mastersService.stores()])
-    data.value = board
+    acceptSnapshot(board, version)
     stores.value = storeData
     errorMessage.value = ''
   } catch { errorMessage.value = '食数報告（ドリンク）を取得できませんでした。' }
@@ -37,9 +37,7 @@ function canEditBooth(name: string) {
   return Boolean(store && auth.canEditStore(store.id))
 }
 const live = provideLiveBoard('meal-drink', () => load(true))
-const { realtimeState } = useRealtimeBoard('meal-drink', () => load(true), (change) => (
-  data.value ? mergeBoardChange(data.value as MealDrinkBoardData & Record<string, unknown>, change, live.reconcile) : false
-))
+const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('meal-drink', data, live.reconcile)
 onMounted(load)
 </script>
 

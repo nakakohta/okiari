@@ -6,9 +6,8 @@ import DTable from '@/components/RestockTable/DTable.vue'
 import { provideLiveBoard } from '@/composables/useLiveBoard'
 import { useRealtimeBoard } from '@/composables/useRealtimeBoard'
 import { boardService, mastersService } from '@/lib/services'
-import { mergeBoardChange } from '@/lib/boardRealtime'
 import { useAuthStore } from '@/stores/auth'
-import type { DrinkBoardData, Store } from '@/lib/types'
+import type { DrinkBoardData, DTableLock, DTableRow, Store } from '@/lib/types'
 
 const auth = useAuthStore()
 const stores = ref<Store[]>([])
@@ -28,21 +27,39 @@ const activeStores = computed(() => stores.value
   ))
 
 async function load(silent = false) {
+  const version = snapshotVersion()
   if (!silent) loading.value = true
   try {
     const [storeData, board] = await Promise.all([mastersService.stores(), boardService.drink()])
     stores.value = storeData
-    data.value = board
+    acceptSnapshot(board, version)
     errorMessage.value = ''
   } catch { errorMessage.value = 'ドリンク補充表を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
 }
-function rows(storeId: number, scope: 'drink' | 'consumable') { return data.value?.dtable_rows.filter((row) => row.store_id === storeId && row.scope === scope) ?? [] }
-function locks(storeId: number, scope: 'drink' | 'consumable') { return data.value?.dtable_locks.filter((lock) => lock.store_id === storeId && lock.scope === scope) ?? [] }
-const live = provideLiveBoard('drink-refill', () => load(true))
-const { realtimeState } = useRealtimeBoard('drink-refill', () => load(true), (change) => (
-  data.value ? mergeBoardChange(data.value as DrinkBoardData & Record<string, unknown>, change, live.reconcile) : false
-))
+function groupByScope<T extends { store_id: number; scope: string }>(records: readonly T[], previous?: Map<string, T[]>) {
+  const groups = new Map<string, T[]>()
+  for (const record of records) {
+    const key = `${record.store_id}:${record.scope}`
+    const group = groups.get(key)
+    if (group) group.push(record)
+    else groups.set(key, [record])
+  }
+  for (const [key, group] of groups) {
+    const old = previous?.get(key)
+    if (old?.length === group.length && group.every((record, index) => record === old[index])) groups.set(key, old)
+  }
+  return groups
+}
+const noRows: DTableRow[] = []
+const noLocks: DTableLock[] = []
+const rowsByScope = computed<Map<string, DTableRow[]>>((previous) => groupByScope(data.value?.dtable_rows ?? noRows, previous))
+const locksByScope = computed<Map<string, DTableLock[]>>((previous) => groupByScope(data.value?.dtable_locks ?? noLocks, previous))
+function rows(storeId: number, scope: 'drink' | 'consumable') { return rowsByScope.value.get(`${storeId}:${scope}`) ?? noRows }
+function locks(storeId: number, scope: 'drink' | 'consumable') { return locksByScope.value.get(`${storeId}:${scope}`) ?? noLocks }
+const viewStores = () => activeStores.value.map((store) => store.id)
+const live = provideLiveBoard('drink-refill', () => load(true), viewStores)
+const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('drink-refill', data, live.reconcile, viewStores)
 onMounted(load)
 </script>
 

@@ -11,10 +11,6 @@ class MockChannel {
   handler: ((message: unknown) => void) | null = null
   on(_type: string, _filter: unknown, handler: (message: unknown) => void) { this.handler = handler; return this }
   subscribe(handler: (status: string) => void) { queueMicrotask(() => handler('SUBSCRIBED')); return this }
-  async send(message: { payload: unknown }) {
-    channels.filter(peer => peer !== this).forEach(peer => peer.handler?.({ payload: message.payload }))
-    return 'ok'
-  }
 }
 export const supabase = {
   auth: { getSession: async () => ({ data: { session: null } }) },
@@ -23,6 +19,9 @@ export const supabase = {
   removeChannel: async () => {},
 }
 export const boardService = {
+  async preview(_board: string, payload: Record<string, unknown>) {
+    channels.forEach(peer => peer.handler?.({ payload: { ...payload, type: 'field_changed' } }))
+  },
   async update(_board: string, _resource: string, id: number, values: Record<string, unknown>) {
     const record = records.find(row => row.id === id)
     if (record) Object.assign(record, values)

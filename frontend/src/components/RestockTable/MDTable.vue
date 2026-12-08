@@ -4,6 +4,7 @@ import { boardService } from '@/lib/services'
 import { compareBoardOrder, nextBoardOrder } from '@/lib/boardOrder'
 import { readInputValue } from '@/lib/liveInput'
 import { liveFieldKey, useLiveBoard } from '@/composables/useLiveBoard'
+import { useCreatedBoardRecord } from '@/composables/useRealtimeBoard'
 import { createAutosaveQueue } from '@/lib/autosave'
 import type { MDTableCell, MDTableColumn, MDTableLock, MDTableRow } from '@/lib/types'
 
@@ -29,6 +30,7 @@ const popupRowId = ref<number | null>(null)
 const autosave = createAutosaveQueue()
 const composing = new Set<string>()
 const live = useLiveBoard()
+const acceptCreated = useCreatedBoardRecord()
 
 const boothGroups = {
   first: ['CSL', 'VIP(ブルー)', 'VIP(レッド)', 'その他'],
@@ -56,13 +58,26 @@ watch(() => props.columns, (columns) => {
     return current && autosave.has(`column:${incoming.id}:title`) ? { ...incoming, title: current.title } : { ...incoming }
   })
 }, { immediate: true, deep: true })
-watch(() => props.cells, (cells) => {
+watch([() => props.rows, () => props.columns, () => props.cells], ([rows, columns, cells]) => {
+  const rowIds = new Set(rows.map(row => row.id))
+  const columnIds = new Set(columns.map(column => column.id))
+  const next: Record<string, string> = {}
   for (const cell of cells) {
+    if (!rowIds.has(cell.row_id) || !columnIds.has(cell.column_id)) continue
     const cellKey = key(cell.row_id, cell.column_id)
     const liveValue = live?.getValue('md-cells', cell.id, 'value', { row_id: cell.row_id, column_id: cell.column_id })
-    if (liveValue !== undefined) values.value[cellKey] = String(liveValue)
-    else if (!autosave.has(cellKey)) values.value[cellKey] = cell.value
+    next[cellKey] = liveValue !== undefined ? String(liveValue)
+      : composing.has(cellKey) || autosave.has(cellKey) ? values.value[cellKey] ?? cell.value : cell.value
   }
+  for (const cellKey of Object.keys(values.value)) {
+    if (cellKey in next) continue
+    const [, rowId, columnId] = cellKey.split(':').map(Number)
+    if (!rowId || !columnId || !rowIds.has(rowId) || !columnIds.has(columnId)) continue
+    const liveValue = live?.getValue('md-cells', 0, 'value', { row_id: rowId, column_id: columnId })
+    if (liveValue !== undefined) next[cellKey] = String(liveValue)
+    else if (composing.has(cellKey) || autosave.has(cellKey)) next[cellKey] = values.value[cellKey] ?? ''
+  }
+  values.value = next
 }, { immediate: true, deep: true })
 
 function key(rowId: number, columnId: number) { return `cell:${rowId}:${columnId}` }
@@ -142,15 +157,15 @@ function selectBooth(row: MDTableRow, booth: string) {
 
 async function addRow() {
   try {
-    await boardService.create('meal-drink', 'md-rows', { floor_group: props.floorGroup, booth_type: props.floorGroup, booth: '', custom_booth: '', sort_order: nextBoardOrder(localRows.value) })
-    emit('refresh')
+    const created = await boardService.create<MDTableRow>('meal-drink', 'md-rows', { floor_group: props.floorGroup, booth_type: props.floorGroup, booth: '', custom_booth: '', sort_order: nextBoardOrder(localRows.value) })
+    if (!acceptCreated?.('mdtable_rows', created)) emit('refresh')
   } catch { emit('error', '行を追加できませんでした。') }
 }
 
 async function addColumn() {
   try {
-    await boardService.create('meal-drink', 'md-columns', { floor_group: props.floorGroup, title: `商品名${localColumns.value.length + 1}`, sort_order: nextBoardOrder(localColumns.value) })
-    emit('refresh')
+    const created = await boardService.create<MDTableColumn>('meal-drink', 'md-columns', { floor_group: props.floorGroup, title: `商品名${localColumns.value.length + 1}`, sort_order: nextBoardOrder(localColumns.value) })
+    if (!acceptCreated?.('mdtable_columns', created)) emit('refresh')
   } catch { emit('error', '列を追加できませんでした。') }
 }
 
@@ -224,7 +239,9 @@ const unsubscribeLive = live?.subscribe((change) => {
     const cell = props.cells.find((item) => item.id === change.recordId)
     const rowId = change.relations?.row_id ?? cell?.row_id
     const columnId = change.relations?.column_id ?? cell?.column_id
-    if (rowId && columnId) values.value[key(rowId, columnId)] = String(change.value ?? '')
+    if (rowId && columnId && localRows.value.some(row => row.id === rowId) && localColumns.value.some(column => column.id === columnId)) {
+      values.value[key(rowId, columnId)] = String(change.value ?? '')
+    }
   }
 })
 </script>

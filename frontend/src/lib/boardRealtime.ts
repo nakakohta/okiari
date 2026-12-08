@@ -13,6 +13,35 @@ export interface BoardChange {
 type BoardState = { board: SharedBoard } & Record<string, unknown>
 const receivedRevisions = new WeakMap<BoardState, { snapshot: number; records: Map<string, number> }>()
 
+export function insertCreatedBoardRecord(state: BoardState, table: string, record: { id: number }): boolean | undefined {
+  const rows = state[table]
+  if (!Array.isArray(rows) || !record || !Number.isSafeInteger(record.id)) return undefined
+  // Realtime may already have delivered this insert or a later deletion.
+  if (rows.some((row) => row.id === record.id) || receivedRevisions.get(state)?.records.has(`${table}:${record.id}`)) return false
+  rows.push(record)
+  return true
+}
+
+export function reconcileBoardSnapshot(previous: BoardState, fresh: BoardState, reconcile: (change: BoardChange) => void) {
+  const { key: boardKey, revision } = fresh.board
+  for (const [table, rows] of Object.entries(fresh)) {
+    if (!Array.isArray(rows)) continue
+    const previousRows = previous[table]
+    if (!Array.isArray(previousRows)) continue
+    const oldRecords = new Map(previousRows.map((row) => [row.id, row]))
+    for (const [index, record] of rows.entries()) {
+      const oldRecord = oldRecords.get(record.id)
+      oldRecords.delete(record.id)
+      if (!oldRecord || Object.keys(record).some((field) => record[field] !== oldRecord[field])) {
+        reconcile({ boardKey, revision, table, operation: oldRecord ? 'UPDATE' : 'INSERT', record, oldRecord: oldRecord ?? null })
+      } else rows[index] = oldRecord
+    }
+    for (const oldRecord of oldRecords.values()) {
+      reconcile({ boardKey, revision, table, operation: 'DELETE', record: null, oldRecord })
+    }
+  }
+}
+
 export function mergeBoardChange(state: BoardState, change: BoardChange, onAccepted?: (change: BoardChange) => void): boolean {
   if (change.boardKey !== state.board.key) return false
   const current = state[change.table]
