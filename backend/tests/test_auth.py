@@ -28,26 +28,33 @@ class AuthVerificationTests(unittest.TestCase):
                 session_digest(token)
             self.assertEqual(error.exception.status_code, 401)
 
-    @patch("app.core.auth.execute", return_value=[{"user_id": "id1", "must_change_password": False}])
-    @patch("app.core.auth.get_user_profile")
-    def test_session_always_reloads_role_and_account_state(self, profile, execute):
-        profile.return_value = {"is_active": True, "role": {"code": "admin"}}
+    def profile(self, role, *, is_active=True, activity_due=False):
+        return {"id": "id1", "is_active": is_active, "role": {"code": role},
+                "must_change_password": False, "activity_due": activity_due}
+
+    @patch("app.core.auth.execute")
+    def test_session_always_reloads_role_and_account_state(self, execute):
+        execute.side_effect = [[self.profile("admin")], [self.profile("viewer")],
+                               [self.profile("viewer", is_active=False)]]
         self.assertEqual(authenticate(self.token).role_code, "admin")
-        profile.return_value["role"] = {"code": "viewer"}
         self.assertEqual(authenticate(self.token).role_code, "viewer")
-        profile.return_value["is_active"] = False
         with self.assertRaises(HTTPException) as error:
             authenticate(self.token)
         self.assertEqual(error.exception.status_code, 403)
-        self.assertEqual(profile.call_count, 3)
         self.assertEqual(execute.call_count, 3)
 
-    @patch("app.core.auth.execute", return_value=[{"user_id": "id1", "must_change_password": False}])
-    @patch("app.core.auth.get_user_profile", return_value={"is_active": True, "role": {"code": "viewer"}})
-    def test_read_does_not_extend_idle_session_but_action_does(self, profile, execute):
-        authenticate(self.token)
+    @patch("app.core.auth.execute")
+    def test_activity_is_written_only_when_due_and_does_not_leak_into_profile(self, execute):
+        execute.side_effect = [[self.profile("viewer", activity_due=True)], [self.profile("viewer")],
+                               [self.profile("viewer", activity_due=True)], []]
+        user = authenticate(self.token)
         self.assertEqual(execute.call_count, 1)
+        self.assertNotIn("activity_due", user.profile)
+        self.assertNotIn("must_change_password", user.profile)
         authenticate(self.token, active=True)
+        self.assertEqual(execute.call_count, 2)
+        authenticate(self.token, active=True)
+        self.assertEqual(execute.call_count, 4)
         self.assertIn("UPDATE app_sessions SET last_activity", execute.call_args.args[0])
 
     def test_bcrypt_compatibility_requests_argon2id_rehash(self):

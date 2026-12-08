@@ -6,7 +6,6 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 
-from app.core.db import get_user_profile
 from app.core.errors import forbidden, unauthorized
 from app.core.postgres import execute, lock_access, lock_board
 
@@ -43,29 +42,34 @@ def session_digest(token: str | None) -> bytes:
 
 def authenticate(token: str | None, *, active: bool = False, logout: bool = False) -> CurrentUser:
     digest = session_digest(token)
-    session = execute(
-        "SELECT user_id, must_change_password FROM app_sessions "
-        "JOIN local_identities ON id = user_id WHERE digest = %s "
-        "AND started_at > now() - interval '30 days' AND last_activity > now() - interval '24 hours' "
-        "AND (%s OR NOT must_change_password OR password_reset_expires_at > clock_timestamp())",
+    rows = execute(
+        "SELECT u.id,u.display_name,u.email,u.role_id,u.is_active,u.created_at,u.updated_at, "
+        "json_build_object('id',r.id,'code',r.code,'name',r.name,'description',r.description,'created_at',r.created_at) AS role, "
+        "i.must_change_password,s.last_activity < now() - interval '5 minutes' AS activity_due "
+        "FROM app_sessions s JOIN local_identities i ON i.id=s.user_id "
+        "LEFT JOIN app_users u ON u.id=s.user_id LEFT JOIN app_roles r ON r.id=u.role_id "
+        "WHERE s.digest=%s AND s.started_at > now() - interval '30 days' "
+        "AND s.last_activity > now() - interval '24 hours' "
+        "AND (%s OR NOT i.must_change_password OR i.password_reset_expires_at > clock_timestamp())",
         (digest, logout),
     )
-    if not session:
+    if not rows:
         raise unauthorized()
-    user_id = str(session[0]["user_id"])
-    profile = get_user_profile(user_id)
-    if not profile or not profile["is_active"]:
+    profile = rows[0]
+    if not profile["is_active"]:
         raise forbidden()
-    role = profile.get("role") or {}
-    if role.get("code") not in ROLE_CODES:
+    role = profile["role"]
+    if role["code"] not in ROLE_CODES:
         raise forbidden()
-    if active:
+    must_change_password = profile.pop("must_change_password")
+    activity_due = profile.pop("activity_due")
+    if active and activity_due:
         execute(
             "UPDATE app_sessions SET last_activity = now() WHERE digest = %s "
             "AND last_activity < now() - interval '5 minutes'",
             (digest,),
         )
-    return CurrentUser(user_id, profile, role, digest, session[0]["must_change_password"])
+    return CurrentUser(str(profile["id"]), profile, role, digest, must_change_password)
 
 
 def get_current_user(request: Request) -> CurrentUser:
