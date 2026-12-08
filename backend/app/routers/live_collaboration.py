@@ -255,7 +255,7 @@ class DeliveryPolicy:
     expires_at: float
 
 
-def session_policies(digests: list[bytes]) -> dict[bytes, DeliveryPolicy]:
+def session_policies(digests: list[bytes]) -> tuple[float, dict[bytes, DeliveryPolicy]]:
     with transaction():
         lock_access()
         observed_at = monotonic()
@@ -271,8 +271,10 @@ def session_policies(digests: list[bytes]) -> dict[bytes, DeliveryPolicy]:
             "AND r.code IN ('admin','leader','sub_leader','viewer')",
             (digests,),
         )
-    return {row["digest"]: DeliveryPolicy(row["code"], set(row["stores"]), observed_at + float(row["seconds_remaining"]))
-            for row in rows}
+    return observed_at, {
+        row["digest"]: DeliveryPolicy(row["code"], set(row["stores"]), observed_at + float(row["seconds_remaining"]))
+        for row in rows
+    }
 
 
 def can_deliver(policy: DeliveryPolicy | None, store: int | None, *, report: bool, scoped: bool) -> bool:
@@ -300,11 +302,11 @@ class Client:
     congested: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
     pending_hints: set[tuple[int | None, bool]] = dataclass_field(default_factory=set)
 
-    def enqueue(self, message: dict, store: int | None, scoped: bool, valid_until: float, revision: int) -> None:
+    def enqueue(self, message: dict, wire: str, store: int | None, scoped: bool, valid_until: float, revision: int) -> None:
         hint = (store, scoped) if message["type"] == "changed" else None
         if hint is not None and hint in self.pending_hints:
             return
-        self.queue.put_nowait((message, store, scoped, valid_until, revision))
+        self.queue.put_nowait((message, store, scoped, valid_until, revision, wire))
         if hint is not None:
             self.pending_hints.add(hint)
 
@@ -324,26 +326,25 @@ class Hub:
         self.delivery_refresh = asyncio.Lock()
         self.authorization: DeliveryAuthorization | None = None
 
-    async def authorization_for(self, recipients: set[bytes]) -> DeliveryAuthorization | None:
-        # Dispatch and stale queue entries share one refresh for connected sessions.
-        # Reuse preserves the original timestamp and invalidates on access changes.
+    async def authorization_for(self, recipients: set[bytes], *, fresh: bool = False) -> DeliveryAuthorization | None:
+        # Check new data-bearing and scoped batches against the DB, independent of NOTIFY latency.
+        # Already-authorized queue entries can share one fresh lookup during backlog recovery.
         async with self.delivery_refresh:
             cached = self.authorization
-            if cached is not None and recipients <= cached.digests and cached.is_current():
+            if not fresh and cached is not None and recipients <= cached.digests and cached.is_current():
                 return cached
             digests = recipients | {client.digest for group in self.clients.values() for client in group}
             for _ in range(2):
                 revision = access_revision()
                 query = asyncio.create_task(asyncio.to_thread(session_policies, list(digests)))
                 try:
-                    policies = await asyncio.shield(query)
+                    checked_at, policies = await asyncio.shield(query)
                 except asyncio.CancelledError:
                     with suppress(Exception):
                         await asyncio.shield(query)
                     raise
-                checked_at = monotonic()
-                if revision == access_revision():
-                    result = DeliveryAuthorization(digests, policies, checked_at, revision)
+                result = DeliveryAuthorization(digests, policies, checked_at, revision)
+                if result.is_current():
                     self.authorization = result
                     return result
             return None
@@ -422,22 +423,27 @@ class Hub:
             if not clients:
                 continue
             try:
-                authorization = await self.authorization_for({client.digest for client in clients})
+                fresh = any(scoped or message["type"] == "field_changed" for _, _, message, _, scoped in deliveries)
+                authorization = await self.authorization_for({client.digest for client in clients}, fresh=fresh)
             except (psycopg.Error, RuntimeError, PoolTimeout, TooManyRequests):
                 logger.warning("Realtime authorization unavailable")
                 for client in clients:
                     client.congested.set()
                 continue
             if authorization is None:
+                # Reconnecting triggers a normal refetch when an unstable check prevented delivery.
+                for client in clients:
+                    client.congested.set()
                 continue
             for group, recipients, message, store, scoped in deliveries:
+                wire = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
                 for client in recipients:
                     policy = authorization.policies.get(client.digest)
                     if policy is None or not can_deliver(policy, store, report=group in REPORT_TABLES, scoped=scoped):
                         continue
                     try:
                         valid_until = min(authorization.checked_at + DELIVERY_AUTH_TTL, policy.expires_at)
-                        client.enqueue(message, store, scoped, valid_until, authorization.revision)
+                        client.enqueue(message, wire, store, scoped, valid_until, authorization.revision)
                     except asyncio.QueueFull:
                         client.congested.set()
 
@@ -449,6 +455,7 @@ class Hub:
                                      **connection_options()) as listener:
                     listener.execute("LISTEN okiari_changes")
                     listener.execute("LISTEN okiari_auth_changes")
+                    mark_access_change()
                     self.submit(None, {"type": "changed"})
                     backoff = 0.25
                     while not stop.is_set():
@@ -463,6 +470,7 @@ class Hub:
                             elif event.get("board") in BOARD_TABLES:
                                 self.submit(event["board"], {"type": "changed"})
             except (psycopg.Error, ValueError, TypeError):
+                mark_access_change()
                 logger.warning("PostgreSQL notification connection lost")
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 5)
@@ -557,23 +565,26 @@ async def send_events(websocket: WebSocket, client: Client, report: bool):
     while not client.congested.is_set():
         try:
             async with asyncio.timeout(10):
-                message, store, scoped, valid_until, checked_revision = await client.queue.get()
+                message, store, scoped, valid_until, checked_revision, wire = await client.queue.get()
         except asyncio.TimeoutError:
-            message, store, scoped, valid_until, checked_revision = {"type": "heartbeat"}, None, False, 0, -1
+            message, store, scoped, valid_until, checked_revision, wire = (
+                {"type": "heartbeat"}, None, False, 0, -1, '{"type":"heartbeat"}',
+            )
         if message["type"] == "changed":
             client.pending_hints.discard((store, scoped))
         # Queued deliveries whose batch authorization is no longer fresh are rechecked.
         if checked_revision != access_revision() or monotonic() >= valid_until:
             authorization = await hub.authorization_for({client.digest})
             if authorization is None:
-                continue
+                client.congested.set()
+                break
             if not can_deliver(authorization.policies.get(client.digest), store, report=report, scoped=scoped):
                 if scoped:
                     continue
                 await websocket.close(code=4401)
                 return
         async with asyncio.timeout(2):
-            await websocket.send_json(message)
+            await websocket.send_text(wire)
     await websocket.close(code=1013)
 
 

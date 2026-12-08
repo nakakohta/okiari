@@ -1,12 +1,13 @@
+from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from app.core.auth import CurrentUser
 from app.routers.live_collaboration import (
-    Client, DeliveryPolicy, Hub, LiveFieldPreview, Reservations, Target, _canonical_value, can_deliver,
+    Client, DeliveryPolicy, Hub, LiveFieldPreview, Reservations, Target, _canonical_value, can_deliver, send_events,
 )
 
 
@@ -41,9 +42,9 @@ class SocketAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_duplicate_pending_refetch_hints_are_coalesced(self):
         client = Client(b"reader", "proxy")
         for _ in range(2):
-            client.enqueue({"type": "changed"}, 1, True, 100, 1)
-            client.enqueue({"type": "field_changed"}, 1, True, 100, 1)
-        client.enqueue({"type": "changed"}, 2, True, 100, 1)
+            client.enqueue({"type": "changed"}, '{"type":"changed"}', 1, True, 100, 1)
+            client.enqueue({"type": "field_changed"}, '{"type":"field_changed"}', 1, True, 100, 1)
+        client.enqueue({"type": "changed"}, '{"type":"changed"}', 2, True, 100, 1)
         self.assertEqual(client.queue.qsize(), 4)
 
 
@@ -56,8 +57,9 @@ class DeliveryAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         hub.start()
         hub.add("inventory", Client(b"reader", "proxy"))
         hub.add("inventory", Client(b"other", "proxy"))
-        session_policies.return_value = {b"reader": DeliveryPolicy("viewer", {1}, 10.08),
-                                         b"other": DeliveryPolicy("viewer", {2}, 30)}
+        policies = {b"reader": DeliveryPolicy("viewer", {1}, 10.08),
+                    b"other": DeliveryPolicy("viewer", {2}, 30)}
+        session_policies.side_effect = lambda _: (clock.return_value, policies.copy())
         first = await hub.authorization_for({b"reader"})
         self.assertEqual(set(session_policies.call_args.args[0]), {b"reader", b"other"})
         clock.return_value = 10.09
@@ -69,11 +71,32 @@ class DeliveryAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         second = await hub.authorization_for({b"reader"})
         self.assertEqual(second.checked_at, 10.11)
         self.assertEqual(session_policies.call_count, 2)
-        session_policies.return_value = {b"other": DeliveryPolicy("viewer", {2}, 30)}
+        del policies[b"reader"]
         revision.return_value = 2
         third = await hub.authorization_for({b"reader"})
         self.assertEqual(third.revision, 2)
         self.assertNotIn(b"reader", third.policies)
+
+    @patch("app.routers.live_collaboration.access_revision", return_value=1)
+    @patch("app.routers.live_collaboration.session_policies")
+    async def test_new_content_rechecks_even_when_change_notification_is_pending(self, session_policies, _):
+        hub = Hub()
+        hub.start()
+        policies = {b"reader": DeliveryPolicy("viewer", {1}, float("inf"))}
+        session_policies.side_effect = lambda _: (monotonic(), policies.copy())
+        self.assertIn(b"reader", (await hub.authorization_for({b"reader"})).policies)
+        policies.clear()
+        self.assertNotIn(b"reader", (await hub.authorization_for({b"reader"}, fresh=True)).policies)
+        self.assertEqual(session_policies.call_count, 2)
+
+    @patch("app.routers.live_collaboration.hub.authorization_for", return_value=None)
+    async def test_unstable_authorization_reconnects_instead_of_silently_losing_hint(self, _):
+        client = Client(b"reader", "proxy")
+        client.enqueue({"type": "changed"}, '{"type":"changed"}', 1, True, 0, -1)
+        socket = AsyncMock()
+        await send_events(socket, client, report=True)
+        socket.send_text.assert_not_awaited()
+        socket.close.assert_awaited_once_with(code=1013)
 
     @patch("app.routers.live_collaboration.access_revision", return_value=1)
     @patch("app.routers.live_collaboration.session_policies")
@@ -84,8 +107,8 @@ class DeliveryAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         def revoke_during_read(digests):
             revision.return_value = 2
             session_policies.side_effect = None
-            session_policies.return_value = {}
-            return {b"reader": DeliveryPolicy("viewer", {1}, float("inf"))}
+            session_policies.return_value = (monotonic(), {})
+            return monotonic(), {b"reader": DeliveryPolicy("viewer", {1}, float("inf"))}
 
         session_policies.side_effect = revoke_during_read
         snapshot = await hub.authorization_for({b"reader"})
