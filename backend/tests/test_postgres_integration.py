@@ -143,6 +143,39 @@ class PostgresIntegration(unittest.TestCase):
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(viewer.get("/users").status_code, 403)
 
+    def test_report_actor_summaries_include_only_id_and_display_name(self):
+        email, user_id = self.add_user("viewer")
+        store_id = self.row["store_id"]
+        with self.owner() as conn:
+            conn.execute("INSERT INTO user_store_assignments (user_id,store_id) VALUES (%s,%s)",
+                         (user_id, store_id))
+            products = dict(conn.execute("SELECT category, min(id) FROM products GROUP BY category").fetchall())
+
+        admin = self.a.get("/auth/me").json()["user"]
+        actor = {"id": admin["id"], "display_name": admin["display_name"]}
+        viewer = self.session(email)
+        cases = (
+            ("/meal-reports", "meal", {"report_date": "2026-01-01", "quantity": 1}, ("reporter",)),
+            ("/drink-refills", "drink", {"quantity": 1}, ("requested_by_user", "completed_by_user")),
+            ("/inventory-checks", "inventory", {"check_date": "2026-01-01", "actual_quantity": 1}, ("checker",)),
+        )
+        for path, category, values, actor_fields in cases:
+            with self.subTest(path=path):
+                created = self.a.post(path, json={"store_id": store_id, "product_id": products[category], **values})
+                self.assertEqual(created.status_code, 201)
+                report = created.json()
+                self.assertEqual(report[actor_fields[0]], actor)
+                if category == "drink":
+                    completed = self.a.patch(f"{path}/{report['id']}/status", json={"status": "completed"})
+                    self.assertEqual(completed.status_code, 200)
+                    self.assertEqual(completed.json()["completed_by_user"], actor)
+
+                listed = viewer.get(path)
+                self.assertEqual(listed.status_code, 200)
+                visible_report = next(record for record in listed.json() if record["id"] == report["id"])
+                for field in actor_fields:
+                    self.assertEqual(visible_report[field], actor)
+
     def test_password_reset_requires_change_and_revokes_cookie(self):
         email, user_id = self.add_user("viewer")
         old = self.session(email)

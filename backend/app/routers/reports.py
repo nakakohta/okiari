@@ -23,22 +23,22 @@ router = APIRouter(tags=["reports"])
 
 STORE_SELECT = "id,name,store_type,is_active,created_at,updated_at"
 PRODUCT_SELECT = "id,name,category,unit,is_active,created_at,updated_at"
-USER_SELECT = "id,display_name,email"
+REPORT_ACTOR_SELECT = "id,display_name"
 MEAL_SELECT = (
     "id,report_date,store_id,product_id,quantity,reported_by,note,created_at,updated_at,"
     f"store:stores({STORE_SELECT}),product:products({PRODUCT_SELECT}),"
-    f"reporter:app_users!meal_reports_reported_by_fkey({USER_SELECT})"
+    f"reporter:app_users!meal_reports_reported_by_fkey({REPORT_ACTOR_SELECT})"
 )
 RESTOCK_SELECT = (
     "id,requested_at,completed_at,store_id,product_id,quantity,status,requested_by,completed_by,note,created_at,updated_at,"
     f"store:stores({STORE_SELECT}),product:products({PRODUCT_SELECT}),"
-    f"requested_by_user:app_users!restock_reports_requested_by_fkey({USER_SELECT}),"
-    f"completed_by_user:app_users!restock_reports_completed_by_fkey({USER_SELECT})"
+    f"requested_by_user:app_users!restock_reports_requested_by_fkey({REPORT_ACTOR_SELECT}),"
+    f"completed_by_user:app_users!restock_reports_completed_by_fkey({REPORT_ACTOR_SELECT})"
 )
 INVENTORY_CHECK_SELECT = (
     "id,check_date,store_id,product_id,expected_quantity,actual_quantity,difference,checked_by,is_confirmed,note,created_at,updated_at,"
     f"store:stores({STORE_SELECT}),product:products({PRODUCT_SELECT}),"
-    f"checker:app_users!inventory_checks_checked_by_fkey({USER_SELECT})"
+    f"checker:app_users!inventory_checks_checked_by_fkey({REPORT_ACTOR_SELECT})"
 )
 INVENTORY_SELECT = (
     "id,store_id,product_id,quantity,updated_by,created_at,updated_at,"
