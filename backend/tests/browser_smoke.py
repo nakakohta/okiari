@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import re
 from time import perf_counter
 from uuid import uuid4
 
@@ -27,16 +28,35 @@ def main():
     parser.add_argument("--url", default="https://localhost:18443")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--channel", default="chrome")
+    parser.add_argument("--password-file", type=Path, help="Password of the synthetic administrator")
     args = parser.parse_args()
-    if not args.url.startswith("https://localhost:"):
+    if not re.fullmatch(r"https://localhost:[1-9][0-9]{0,4}", args.url):
         parser.error("This test requires the isolated localhost TLS stack")
+    password = (args.password_file.read_text(encoding="utf-8").rstrip("\r\n")
+                if args.password_file else "OnlyForSyntheticTest2026!")
+    ws_origin = args.url.replace("https://", "wss://", 1)
 
     args.output.mkdir(exist_ok=True, parents=True)
     with sync_playwright() as driver:
         browser = driver.chromium.launch(channel=args.channel)
-        cookie_settings = {"ignore_https_errors": True}
-        left = browser.new_context(viewport={"width": 1440, "height": 900}, **cookie_settings).new_page()
-        right = browser.new_context(**driver.devices["Pixel 7"], **cookie_settings).new_page()
+        context_settings = {"ignore_https_errors": True, "service_workers": "block"}
+        desktop = browser.new_context(viewport={"width": 1440, "height": 900}, **context_settings)
+        mobile = browser.new_context(**driver.devices["Pixel 7"], **context_settings)
+        blocked = []
+
+        def block_http(route):
+            blocked.append("HTTP")
+            route.abort()
+
+        def block_ws(route):
+            blocked.append("WebSocket")
+            route.close()
+
+        for context in (desktop, mobile):
+            context.route(lambda url: not url.startswith((args.url + "/", "data:", "blob:")), block_http)
+            context.route_web_socket(lambda url: not url.startswith(ws_origin + "/"), block_ws)
+        left = desktop.new_page()
+        right = mobile.new_page()
         for page in (left, right):
             page.add_init_script("""
                 const Wire = window.WebSocket;
@@ -54,7 +74,7 @@ def main():
         for page in (left, right):
             page.on("request", lambda request: request_urls.append(request.url))
             page.on("pageerror", lambda error: errors.append(str(error)))
-            response = login(page, args.url, "admin@example.org", "OnlyForSyntheticTest2026!")
+            response = login(page, args.url, "admin@example.org", password)
             assert "frame-ancestors 'none'" in response.headers.get("content-security-policy", "")
             assert "camera=()" in response.headers.get("permissions-policy", "")
             for route in ROUTES:
@@ -163,7 +183,7 @@ def main():
         right.screenshot(path=str(args.output / "mobile-emulation.png"), full_page=True)
         outside = [url for url in request_urls if not url.startswith(args.url + "/")
                    and not url.startswith(("data:", "blob:"))]
-        assert not outside, "Browser made unexpected cross-origin requests"
+        assert not outside and not blocked, "Browser attempted unexpected cross-origin requests"
         assert not errors, f"Unexpected browser errors: {errors}"
         browser.close()
     print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, expiry, offline draft and IME conflict")

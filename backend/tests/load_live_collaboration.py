@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import secrets
 import ssl
 from time import perf_counter
@@ -87,7 +88,7 @@ async def run(opts):
         fixtures = json.load(source)
     if opts.clients > len(fixtures["tokens"]):
         raise ValueError("Insufficient fixture sessions")
-    if not opts.url.startswith("https://localhost:"):
+    if not re.fullmatch(r"https://localhost:[1-9][0-9]{0,4}", opts.url):
         raise ValueError("Load tests accept only isolated localhost TLS")
     tls = ssl.create_default_context(cafile=str(opts.ca))
     ws_origin = opts.url.replace("https://", "wss://", 1)
@@ -137,9 +138,10 @@ async def run(opts):
         own = str(uuid4())
         fields = ("note", "actual_quantity" if board == INV else "requested_quantity")
         async with httpx.AsyncClient(
-            base_url=opts.url, verify=tls, headers={"Origin": opts.url, "Cookie": f"{COOKIE}={token}"}, timeout=5,
+            base_url=opts.url, verify=tls, headers={"Origin": opts.url, "Cookie": f"{COOKIE}={token}"},
+            timeout=5, trust_env=False,
         ) as api, connect(ws_origin + f"/api/ws/boards/{board}", ssl=tls, origin=opts.url,
-                         additional_headers={"Cookie": f"{COOKIE}={token}"}, max_queue=64) as socket:
+                         additional_headers={"Cookie": f"{COOKIE}={token}"}, max_queue=64, proxy=None) as socket:
             ready = await asyncio.wait_for(socket.recv(), 10)
             epoch = json.loads(ready)["epoch"]
             init = perf_counter()
@@ -205,7 +207,7 @@ async def run(opts):
                     counts["receiver_error"] += 1
 
     await asyncio.gather(*(editor(index, token) for index, token in enumerate(fixtures["tokens"][:opts.clients])))
-    async with httpx.AsyncClient(base_url=opts.url, verify=tls,
+    async with httpx.AsyncClient(base_url=opts.url, verify=tls, trust_env=False,
                                  headers={"Cookie": f"{COOKIE}={fixtures['tokens'][0]}"}) as api:
         for board, table in ((DRINK, "dtable_rows"), (INV, "mtable_rows")):
             response = await api.get(f"/api/boards/{board}")
