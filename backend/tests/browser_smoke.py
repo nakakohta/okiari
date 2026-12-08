@@ -1,6 +1,8 @@
 """Desktop Chromium and mobile viewport smoke test against the isolated test stack."""
 
 import argparse
+import json
+from math import ceil
 from pathlib import Path
 import re
 from time import perf_counter
@@ -11,6 +13,7 @@ from playwright.sync_api import expect, sync_playwright
 
 ROUTES = ("/dashboard", "/meal-report-drink", "/meal-report-food", "/drink-supply-drink",
           "/drink-supply-pop", "/inventory", "/user-management", "/permissions")
+ROW_FIELD = 'input[data-live-field^="d-rows:"][data-live-field$=":note"]'
 
 
 def login(page, url, email, password):
@@ -23,15 +26,80 @@ def login(page, url, email, password):
     return response
 
 
+def frame_presented(page):
+    page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+
+def browser_timings(left, right, url, count):
+    path = url + "/drink-supply-drink"
+    ws_url = url.replace("https://", "wss://", 1) + "/api/ws/boards/drink-refill"
+
+    def confirmed_values_only(route):
+        server = route.connect_to_server()
+
+        def forward(message):
+            if json.loads(message).get("type") != "field_changed":
+                route.send(message)
+
+        server.on_message(forward)
+
+    right.route_web_socket(ws_url, confirmed_values_only)
+    source = left.locator(ROW_FIELD).first
+    peer = right.locator(ROW_FIELD).first
+    connected = right.get_by_text("● リアルタイム接続中")
+    timings = {"initial_render": [], "confirmed_render": [], "reconnect_render": []}
+
+    def saved(value):
+        with left.expect_response(lambda response: response.url.endswith("/live/commit") and response.status == 200):
+            source.fill(value)
+            source.blur()
+
+    for _ in range(count):
+        start = perf_counter()
+        right.goto(path, wait_until="commit")
+        expect(peer).to_be_visible()
+        frame_presented(right)
+        timings["initial_render"].append((perf_counter() - start) * 1000)
+        expect(connected).to_be_visible()
+
+        value = f"確定 {uuid4().hex[:8]}"
+        start = perf_counter()
+        saved(value)
+        expect(peer).to_have_value(value)
+        frame_presented(right)
+        timings["confirmed_render"].append((perf_counter() - start) * 1000)
+
+        right.context.set_offline(True)
+        right.evaluate("window.okiariTestSockets.forEach(socket => socket.close())")
+        expect(right.get_by_text("● 再接続中")).to_be_visible()
+        offline_value = f"再同期 {uuid4().hex[:8]}"
+        saved(offline_value)
+        start = perf_counter()
+        right.context.set_offline(False)
+        expect(peer).to_have_value(offline_value)
+        expect(connected).to_be_visible()
+        frame_presented(right)
+        timings["reconnect_render"].append((perf_counter() - start) * 1000)
+
+    return {
+        name: {"n": count, "p95_ms": round(sorted(samples)[ceil(count * .95) - 1], 2)}
+        for name, samples in timings.items()
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="https://localhost:18443")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--channel", default="chrome")
     parser.add_argument("--password-file", type=Path, help="Password of the synthetic administrator")
+    parser.add_argument("--performance-samples", type=int, default=0,
+                        help="Measure authenticated browser rendering and resync after the smoke checks")
     args = parser.parse_args()
     if not re.fullmatch(r"https://localhost:[1-9][0-9]{0,4}", args.url):
         parser.error("This test requires the isolated localhost TLS stack")
+    if not 0 <= args.performance_samples <= 50:
+        parser.error("--performance-samples must be between 0 and 50")
     password = (args.password_file.read_text(encoding="utf-8").rstrip("\r\n")
                 if args.password_file else "OnlyForSyntheticTest2026!")
     ws_origin = args.url.replace("https://", "wss://", 1)
@@ -87,9 +155,8 @@ def main():
             page.goto(args.url + "/drink-supply-drink")
             expect(page.get_by_text("● リアルタイム接続中")).to_be_visible()
 
-        row_field = 'input[data-live-field^="d-rows:"][data-live-field$=":note"]'
-        field_a = left.locator(row_field).first
-        field_b = right.locator(row_field).first
+        field_a = left.locator(ROW_FIELD).first
+        field_b = right.locator(ROW_FIELD).first
         expect(left.locator(".d-table").first).to_be_visible()
         if not field_a.count():
             left.get_by_role("button", name="＋行追加", exact=True).first.click()
@@ -184,6 +251,10 @@ def main():
         expect(field_a).to_have_value(latest)
         left.screenshot(path=str(args.output / "desktop.png"), full_page=True)
         right.screenshot(path=str(args.output / "mobile-emulation.png"), full_page=True)
+        if args.performance_samples:
+            timings = browser_timings(left, right, args.url, args.performance_samples)
+            (args.output / "performance.json").write_text(json.dumps(timings, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(timings))
         outside = [url for url in request_urls if not url.startswith(args.url + "/")
                    and not url.startswith(("data:", "blob:"))]
         assert not outside and not blocked, "Browser attempted unexpected cross-origin requests"

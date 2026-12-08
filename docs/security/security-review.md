@@ -33,3 +33,41 @@
 Trivy 0.77.0の脆弱性DBは2026-12-07 22:03 JST更新。PostgreSQL、FastAPI、Nginxの基準イメージと、修正後にビルドしたFastAPI・Nginxイメージは全重大度で0件。Caddyは10検出（High 2、Medium 7、重大度未分類1）で、実バイナリと設定例を [証跡](../evidence/windows-rc-2026-12-08.md) に記録した。Caddyの安定最上位は12月8日確認時点でv2.11.9。修正版の採用後にHTTPS、WSS、転送ヘッダー、証明書の発行と更新を再確認する。 [Caddy公式リリース](https://github.com/caddyserver/caddy/releases/latest)
 
 **本番リリース判定はBlocked。** Highの解消、独立診断・再レビュー、実VPS受入、実データ照合、切替承認が残る。50人の追加負荷で確認したリソース制約は [短時間負荷](../evidence/windows-rc-2026-12-08.md#短時間負荷) に記録した。
+
+## Caddy安定版と残存依存の再評価（2026-12-09 JST）
+
+リポジトリの試験設定は内部CAとNginxへのリバースプロキシを使用。本番設定例は公開IP用のACMEクライアント、HSTS、Nginxへのリバースプロキシを使用する。公式の最新安定リリースは2.11.9。次の修正済み安定イメージが出た時点で、依存モジュールの実バイナリ、TLS・転送ヘッダー・WSS、ブラウザと性能を確認する。開発ブランチやスキャナー除外は採用していない。[Caddy公式リリース](https://github.com/caddyserver/caddy/releases/latest)・[隔離設定](../../infra/Caddyfile.test)・[本番設定例](../../infra/Caddyfile.example)
+
+| 検出 | 依存と修正状況 | リポジトリ内の経路評価 |
+| --- | --- | --- |
+| High CVE-2026-116587、Medium CVE-2026-116585・CVE-2026-116586 | Go JOSE v3.0.5。v3修正なし。v4系列の修正下限は順に4.1.6、4.1.5、4.1.5。 | 現行設定に利用者からJWK、JWEまたはJOSE JSONを受け取る経路や組み込みACMEサーバーはない。本番設定例のACMEクライアントは固定CAを信頼する。Highは未解決。 [High](https://github.com/go-jose/go-jose/security/advisories/GHSA-mgcc-cww5-fp2q)・[Medium 116585](https://github.com/go-jose/go-jose/security/advisories/GHSA-4w3g-jfj2-cw2q)・[Medium 116586](https://github.com/go-jose/go-jose/security/advisories/GHSA-vvm8-gf78-28g4) |
+| High CVE-2026-78661、Medium CVE-2026-97045 | `golang.org/x/net` v0.60.0。両方ともv0.62.0で修正。 | 現行ハンドラーはリバースプロキシとヘッダー設定。利用者のHTMLを `x/net/html` で解析・再描画するハンドラーは確認できない。Highは未解決。 [High](https://pkg.go.dev/vuln/GO-2026-6860)・[Medium](https://pkg.go.dev/vuln/GO-2026-6866) |
+| Medium CVE-2026-128085（3モジュール） | SDK・trace v1.46.0、SDK log v0.22.0。3モジュールとも修正下限1.47.0。 | 両設定にトレースハンドラーや外部からテレメトリを取り込む経路はない。 [メンテナーの勧告](https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-q7gw-24fr-5p69)・[SDK log安定版](https://github.com/open-telemetry/opentelemetry-go/releases/tag/sdk/log/v1.47.0) |
+| Medium CVE-2026-97054 | Go標準ライブラリ1.27.3。既知の修正は1.26.11と1.27.4。 | 問題の前提はHTTP/1の対象ハンドラーがリクエスト本文を制限しながらレスポンスヘッダーを並行処理すること。`request_body` は未構成。標準ライブラリに含まれるため通常のHTTP利用だけから除外できず、バイナリ更新待ち。 [Go公式勧告](https://pkg.go.dev/vuln/GO-2026-6859) |
+| 重大度未分類 GO-2026-5932 | `golang.org/x/crypto` v0.57.0。Go脆弱性DBは旧OpenPGPパッケージで全バージョンの未修正範囲も報告している。 | 両設定とアプリの経路にOpenPGP入力はない。スキャナーの暫定修正バージョンだけでは解消判定しない。 [Go公式勧告](https://pkg.go.dev/vuln/GO-2026-5932) |
+
+実VPSでは稼働中のCaddy実ファイルとビルド情報、ロード済みCaddy設定と追加モジュール、公開TLSをチームが照合する。Highの残存を解消し、残すMediumは人間が承認するまで、セキュリティゲートは **Blocked**。
+
+## 修正後の独立再レビュー（2026-12-09 JST）
+
+実装とは別の読み取り専用コンテキストで、現行ソースと `380f564` からの差分を比較。初回は店舗変更の境界、一時パスワード有効期限、補充行作成時のロック、在庫への副作用、接続認証待ちと個人情報の応答範囲を確認した。`67f70ba` の再レビューで、データ付き新規バッチの認可に古い状態を使い得る点と、再認可が安定しない場合に報告画面の再取得通知が欠落する点を指摘した。
+
+同じ独立レビュアーが実行時コード `bb8d1bf8a3fcf3125de0f348548ad4335d0f9159` を再確認した。追加の High / Medium は見つからなかった。店舗範囲付き通知とプレビューはDBからバッチごとに新しく認可し、認可が安定しない場合は再接続時に再取得する。確認済みの待機フレームに再利用できる認可は照会開始時から最大100msかつセッション期限内。失効通知の実環境での伝播時間と、送信済みフレームがネットワーク経由で到着する時刻は静的レビューの範囲外。過負荷時や失効通知リスナーの再接続時は失敗を閉じる方向で扱う。 [配信設計](../realtime.md)
+
+最終候補 `0612dfc53b54f5091457c6e14498bed69aa275ec` の独立静的レビューでも、追加の High / Medium は確認されなかった。セッション・プロフィール照会の統合は失効・期限・ロール判定と応答項目を維持。専用配信接続の終了競合が一般側へフォールバックしないことと、候補に試行中のボードロック変更が含まれないことを確認した。Caddyの既知の依存指摘、実環境の到達性、強制終了時の挙動はこの再レビューの判定対象外。
+
+| 確認範囲 | 検証経路 |
+| --- | --- |
+| 認証・セッション | パスワード期限・有効状態、試行制限、CookieとOrigin、失効時の再認可、WS認証待ちの制限をソースと回帰で確認する。 |
+| 認可・業務 | 4ロール、店舗の元・先、報告と共同編集の異なる許可、親子関係、ロック、LWW、在庫、役割・個人情報の最小応答を確認する。 |
+| 入力とブラウザ | Pydanticとパラメータ化DB、代表画面のCSP・キャッシュ・API文書非公開、ローカルCAとWSS、正常操作の受動診断を照合する。 |
+| データ・運用 | DBロールのDDL分離、監査・論理削除、冪等移行、秘密ファイル、暗号化復元、読み取り権限のCIとイメージ監査を確認する。 |
+
+Daybreak はアクセス未付与。独立ソースレビューは実施済み。能動診断と攻撃再現は **Not run**、VPS上の稼働構成や現場回線での検証は **Team pending**。 [動的確認の範囲](dast-report.md)・[試験報告](../test-report.md)
+
+## 最終候補の依存・構成・受動診断の再確認
+
+- Trivy 0.77.0で脆弱性DBを2026-12-08 22:05 JST更新版へ更新した。ローカル最終イメージ4つを照合し、FastAPI `dc50795aa29b`、Nginx `5a43e195e749`、PostgreSQL `271ed1b7fcbd` は全重大度0件。Caddy `984ab65c4f11` は High 2、Medium 7、重大度未分類1で前回と一致。調査済みの公式安定版と次の採用条件は上表を参照。
+- 稼働テストCaddyのビルド情報と構成を確認。両設定で管理API無効。テスト構成のハンドラーはリバースプロキシ、本番設定例にはヘッダー処理が加わり、証明書発行者はそれぞれ内部CAとACMEクライアント。実VPSにロードされた設定の照合はチーム担当。
+- ルートと `frontend` の npm 監査0件、固定Python依存はpip-audit 2.10.1で0件、Bandit 1.9.4はMedium以上0件。Gitleaks 8.30.1で固定候補の作業ツリーを照合し0件。 [固定候補PRのCI](https://github.com/nakakohta/okiari/actions/runs/48097201924)
+- ZAP 2.17.1の受動診断は合成HTTP 69件、High・Medium 0件。LowのHSTS指摘の判断は試験用設定と実VPSで区別する。 [受動診断結果](dast-report.md)

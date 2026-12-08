@@ -25,3 +25,9 @@ ZAP 2.17.1の公式安定イメージ `sha256:d0fa70b1d435b883ed66ab97f8b50a5406
 | Informational 10109、10015、10112 | SPA検出5件、キャッシュの確認5件、セッション応答の検出2件。レスポンスの `Cache-Control: private, no-store` とCookie属性を個別に確認した。 |
 
 ZAPの対象は収集したHTTP応答。WebSocketの配信そのものは既存ブラウザ・実DB回帰で確認した。
+
+## 最終候補の回帰（2026-12-09 JST）
+
+実行時候補 `0612dfc53b54f5091457c6e14498bed69aa275ec`。試験CAを信頼する専用クライアントで、無認証のSPA・静的ファイル・readiness、4ロールでのログイン、プロフィール・全4ボード・報告・各マスターの通常取得、管理APIの許可または拒否、ログアウト、無効アカウントのログイン拒否を含む69件を収集した。HARの認証値とログイン入力は記録対象から除外した。
+
+ZAP 2.17.1を `--network none` と `sendRequests: false` で実行。受動診断は終了コード0。High・Mediumは0件、Lowは隔離CaddyでHSTSがないという指摘1種類・5応答。InformationalはSPA確認5応答、キャッシュ確認4応答、セッション管理確認2応答。ChromiumのPC・スマートフォン寸法の8画面とWSSの正常な共同編集、IMEと再接続は別途回帰で確認した。WebSocket心拍とプレビューは受動HARの対象外。認証済み能動DAST・API能動診断と攻撃再現は **Not run**。 [機能試験とカバレッジ](../test-report.md)
