@@ -1,0 +1,15 @@
+{
+	admin off
+	default_sni {$OKIARI_PUBLIC_IP}
+}
+
+https://{$OKIARI_PUBLIC_IP} {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+		}
+	}
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy 127.0.0.1:8080
+}

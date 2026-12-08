@@ -1,0 +1,29 @@
+# Apply after docker-compose.prod.yml. Use a separate project and synthetic credentials.
+services:
+  db:
+    cpus: 1.4
+    mem_limit: 1g
+  migrate:
+    cpus: 1
+    mem_limit: 512m
+  backend:
+    cpus: 1.8
+    mem_limit: 1536m
+  frontend:
+    cpus: 0.4
+    mem_limit: 256m
+  caddy:
+    image: caddy:2.11.9-alpine
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile"]
+    ports:
+      - "127.0.0.1:18443:18443"
+    networks: [web]
+    volumes:
+      - ./infra/Caddyfile.test:/etc/caddy/Caddyfile:ro
+      - test_caddy_data:/data
+    cpus: 0.4
+    mem_limit: 256m
+    depends_on: [frontend]
+
+volumes:
+  test_caddy_data:

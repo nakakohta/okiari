@@ -50,3 +50,8 @@ __screenshots__/
 # Local Python environments
 .venv/
 .venv_backup/
+__pycache__/
+*.pgdump
+*.dump
+/secrets/
+/migration-bundles/

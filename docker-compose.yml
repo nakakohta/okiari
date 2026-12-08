@@ -1,40 +1,64 @@
 services:
-  backend:
-    build:
-      context: ./backend
-    container_name: backend
-    env_file: .env
-    ports:
-      - "${DEV_BIND_ADDRESS:-127.0.0.1}:18000:8000"
+  db:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: okiari
+      POSTGRES_USER: okiari_owner
+      POSTGRES_PASSWORD: ${DEV_DB_OWNER_PASSWORD:?Set DEV_DB_OWNER_PASSWORD}
+    networks: [database]
     volumes:
-      - ./backend:/app
-      - /app/.venv
+      - postgres17_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U okiari_owner -d okiari"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: ./backend
+    command: ["python", "-m", "app.manage", "migrate"]
+    environment:
+      DATABASE_URL: postgresql://okiari_owner@db/okiari
+      OKIARI_ENV: development
+      PGPASSWORD: ${DEV_DB_OWNER_PASSWORD:?Set DEV_DB_OWNER_PASSWORD}
+      APP_DB_USER: okiari_app
+      APP_DB_PASSWORD: ${DEV_DB_APP_PASSWORD:?Set DEV_DB_APP_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [database]
+
+  backend:
+    build: ./backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--ws-max-size", "16384"]
+    environment:
+      DATABASE_URL: postgresql://okiari_app@db/okiari
+      PGPASSWORD: ${DEV_DB_APP_PASSWORD:?Set DEV_DB_APP_PASSWORD}
+      OKIARI_ENV: development
+      PUBLIC_ORIGINS: ${DEV_PUBLIC_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      FORWARDED_ALLOW_IPS: ""
+    volumes:
+      - ./backend/app:/app/app:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [default, database]
 
   frontend:
-    build:
-      context: ./frontend
-    container_name: frontend
+    build: ./frontend
     environment:
-      VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:?Set VITE_SUPABASE_URL in .env}
-      VITE_SUPABASE_PUBLISHABLE_KEY: ${VITE_SUPABASE_PUBLISHABLE_KEY:?Set VITE_SUPABASE_PUBLISHABLE_KEY in .env}
-      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+      OKIARI_PROXY_TARGET: http://backend:8000
+    depends_on: [backend]
     ports:
       - "${DEV_BIND_ADDRESS:-127.0.0.1}:5173:5173"
     volumes:
-      - ./frontend:/app
-      - /app/node_modules
+      - ./frontend/src:/app/src
+      - ./frontend/public:/app/public
+      - ./frontend/vite.config.ts:/app/vite.config.ts:ro
 
-  db:
-    image: postgres:16
-    container_name: postgres
-    environment:
-      POSTGRES_USER: appuser
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env before starting the development database}
-      POSTGRES_DB: graduation
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
+networks:
+  database:
+    internal: true
 
 volumes:
-  postgres_data:
+  postgres17_dev_data:
