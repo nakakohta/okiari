@@ -195,7 +195,14 @@ export const boardService = {
     return data
   },
   async preview(board: BoardKey, payload: object) {
-    await api.post(`/boards/${board}/live/preview`, payload)
+    const { data } = await api.post<{ revision: number }>(`/boards/${board}/live/preview`, payload, { timeout: 3_000 })
+    return data
+  },
+  async commit(board: BoardKey, clientId: string, clientSeq: number) {
+    const { data } = await api.post<{ applied: boolean; revision: number; boardRevision: number; recordId?: number }>(
+      `/boards/${board}/live/commit`, { clientId, clientSeq }, { timeout: 4_000 },
+    )
+    return data
   },
   async remove(board: BoardKey, resource: BoardResource, id: number) {
     await api.delete(`/boards/${board}/${resource}/${id}`)

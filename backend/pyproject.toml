@@ -5,10 +5,16 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "fastapi[standard]>=0.136.3",
-    "python-dotenv>=1.2.2",
-    "supabase>=2.31.0",
+    "fastapi>=0.136.3",
+    "uvicorn[standard]>=0.46.0",
+    "email-validator>=2.3.0",
+    "psycopg[binary,pool]>=3.3.3,<4",
+    "argon2-cffi>=25.1,<26",
+    "bcrypt>=5.0,<6",
 ]
+
+[dependency-groups]
+dev = ["httpx>=0.28.1"]
 
 [tool.fastapi]
 entrypoint = "app.main:app"

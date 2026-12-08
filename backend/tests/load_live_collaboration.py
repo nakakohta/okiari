@@ -1,137 +1,214 @@
-"""In-process hot-path load probe for the live collaboration manager.
-
-This intentionally avoids Supabase and network latency so it measures the
-single-worker receive/revision/fan-out path. Run the browser/network acceptance
-test separately in the deployment environment.
-"""
-
-from __future__ import annotations
+"""Run authenticated TLS REST and WebSocket editing against an isolated Compose project."""
 
 import argparse
 import asyncio
+from collections import Counter
+from hashlib import sha256
+import json
 import math
-import time
-from collections import defaultdict
+import os
+from pathlib import Path
+import random
+import secrets
+import ssl
+from time import perf_counter
+from uuid import uuid4
 
-from app.core.auth import CurrentUser
-from app.routers.live_collaboration import Connection, LiveCollaborationManager
+import psycopg
+from websockets.asyncio.client import connect
 
-
-class ProbeWebSocket:
-    def __init__(self, starts: dict[int, float], latencies: list[float]) -> None:
-        self.starts = starts
-        self.latencies = latencies
-
-    async def send_json(self, message: dict) -> None:
-        revision = message.get("revision")
-        if isinstance(revision, int) and revision in self.starts:
-            self.latencies.append(time.perf_counter() - self.starts[revision])
-        await asyncio.sleep(0)
+from app.core.postgres import connection_options
+from app.legacy_migration import read_private, write_private
 
 
-def percentile(values: list[float], percentage: float) -> float:
-    ordered = sorted(values)
-    index = min(len(ordered) - 1, math.ceil(len(ordered) * percentage) - 1)
-    return ordered[index]
+COOKIE = "__Host-okiari_session"
+DRINK = "drink-refill"
+INV = "inventory"
 
 
-async def run(
-    duration: float,
-    connections_count: int,
-    editors_count: int,
-    edits_per_editor_second: int,
-) -> None:
-    if editors_count > connections_count:
-        raise ValueError("editors cannot exceed connections")
-    manager = LiveCollaborationManager()
-    manager._next_revision[1] = 7_000_000_000
-    manager._schedule_live_persist = lambda _live: None
-    manager._schedule_canonical = lambda _board, _live: None
-    starts: dict[int, float] = {}
-    latencies: list[float] = []
-    editors: list[Connection] = []
-    sequences: defaultdict[str, int] = defaultdict(int)
+def provision(path, total):
+    fixtures = {"tokens": [], "rows": {DRINK: [], INV: []}}
+    with psycopg.connect(os.environ["DATABASE_URL"], **connection_options()) as conn:
+        email = f"load-{uuid4().hex[:12]}"
+        role = conn.execute("SELECT id FROM app_roles WHERE code='leader'").fetchone()[0]
+        boards = dict(conn.execute("SELECT key,id FROM shared_boards").fetchall())
+        for index in range(total):
+            user = conn.execute("INSERT INTO local_identities DEFAULT VALUES RETURNING id").fetchone()[0]
+            conn.execute("INSERT INTO app_users (id,email,display_name,role_id) VALUES (%s,%s,'Load fixture',%s)",
+                         (user, f"{email}-{index}@example.org", role))
+            token = secrets.token_urlsafe(32)
+            conn.execute("INSERT INTO app_sessions (digest,user_id) VALUES (%s,%s)",
+                         (sha256(token.encode()).digest(), user))
+            fixtures["tokens"].append(token)
+        for index in range(12):
+            name = f"Load fixture {email}-{index}"
+            store = conn.execute("INSERT INTO stores (name) VALUES (%s) RETURNING id", (name,)).fetchone()[0]
+            product = conn.execute("INSERT INTO products (name,category) VALUES (%s,'inventory') RETURNING id",
+                                   (name,)).fetchone()[0]
+            for board, table, fields in (
+                (DRINK, "dtable_rows", (boards[DRINK], store, "consumable")),
+                (INV, "mtable_rows", (boards[INV], store, product)),
+            ):
+                statement = (
+                    "INSERT INTO dtable_rows (board_id,store_id,scope) VALUES (%s,%s,%s) RETURNING id"
+                    if table == "dtable_rows" else
+                    "INSERT INTO mtable_rows (board_id,store_id,product_id) VALUES (%s,%s,%s) RETURNING id"
+                )
+                fixtures["rows"][board].append(conn.execute(statement, fields).fetchone()[0])
+    with write_private(path) as output:
+        output.write(json.dumps(fixtures).encode())
 
-    connections: set[Connection] = set()
-    for index in range(connections_count):
-        user_id = f"00000000-0000-0000-0000-{index:012d}"
-        user = CurrentUser(
-            auth_user_id=user_id,
-            profile={"is_active": True},
-            role={"code": "leader"},
-        )
-        connection = Connection(ProbeWebSocket(starts, latencies), user)
-        connections.add(connection)
-        if len(editors) < editors_count:
-            editors.append(connection)
-            manager._authorization_cache[(
-                user_id,
-                "drink-refill",
-                "d-rows",
-                10,
-                "item_name",
-                None,
-                None,
-            )] = (float("inf"), 1, 10)
-    manager._connections["drink-refill"] = connections
 
-    edits_per_second = editors_count * edits_per_editor_second
-    burst_interval = 1 / edits_per_editor_second
-    started_at = time.perf_counter()
-    deadline = started_at + duration
-    next_burst = started_at
-    sent = 0
-    while time.perf_counter() < deadline:
-        now = time.perf_counter()
-        if now < next_burst:
-            await asyncio.sleep(next_burst - now)
-            continue
-        tick = time.perf_counter()
-        base_revision = manager._next_revision[1]
-        messages = []
-        for index, editor in enumerate(editors):
-            sequences[editor.user.auth_user_id] += 1
-            starts[base_revision + index + 1] = tick
-            messages.append(manager.edit("drink-refill", editor, {
-                "type": "field_edit",
-                "board": "drink-refill",
-                "resource": "d-rows",
-                "recordId": 10,
-                "field": "item_name",
-                "value": f"value-{sent + index}",
-                "clientId": editor.user.auth_user_id,
-                "clientSeq": sequences[editor.user.auth_user_id],
-            }))
-        await asyncio.gather(*messages)
-        sent += len(editors)
-        next_burst += burst_interval
+def stats(values):
+    data = sorted(values)
+    return {
+        "n": len(data),
+        **{f"p{int(p * 100)}_ms": round(data[max(0, math.ceil(len(data) * p) - 1)] * 1000, 2)
+           for p in (0.5, 0.95, 0.99) if data},
+    }
 
-    expected_deliveries = sent * connections_count
-    delivered = len(latencies)
-    p95_ms = percentile(latencies, 0.95) * 1000
-    actual_rate = sent / duration
-    print(
-        f"connections={connections_count} editors={editors_count} sent={sent} "
-        f"delivered={delivered}/{expected_deliveries} rate={actual_rate:.1f}/s p95_ms={p95_ms:.2f}"
-    )
-    if delivered != expected_deliveries:
-        raise SystemExit("live collaboration load probe dropped deliveries")
-    if p95_ms >= 200:
-        raise SystemExit(f"live collaboration load probe exceeded p95 target: {p95_ms:.2f}ms")
-    if actual_rate < edits_per_second * 0.95:
-        raise SystemExit(f"live collaboration load probe missed input rate: {actual_rate:.1f}/s")
+
+async def run(opts):
+    import httpx
+
+    with read_private(opts.fixtures) as source:
+        fixtures = json.load(source)
+    if opts.clients > len(fixtures["tokens"]):
+        raise ValueError("Insufficient fixture sessions")
+    if not opts.url.startswith("https://localhost:"):
+        raise ValueError("Load tests accept only isolated localhost TLS")
+    tls = ssl.create_default_context(cafile=str(opts.ca))
+    ws_origin = opts.url.replace("https://", "wss://", 1)
+    counts = Counter()
+    measurements = {name: [] for name in ("initial_api", "preview_peer", "commit", "changed_hint")}
+    observed = {}
+    hint_observed = {}
+    waiting = {}
+    latest = {}
+    started = 0.0
+    barrier = asyncio.Barrier(opts.clients)
+
+    async def receiver(socket, client_index, board):
+        async for frame in socket:
+            event = json.loads(frame)
+            if event["type"] == "field_changed":
+                key = (event["clientId"], event["clientSeq"])
+                if key in waiting and observed.pop((key, client_index), False):
+                    measurements["preview_peer"].append(perf_counter() - waiting.pop(key))
+            elif event["type"] == "changed":
+                hint_observed[(board, client_index)] = perf_counter()
+
+    async def editor(index, token):
+        nonlocal started
+        board = INV if index % 3 == 0 else DRINK
+        peers = [i for i in range(opts.clients) if (i % 3 == 0) == (board == INV) and i != index]
+        peer = peers[index % len(peers)] if peers else index
+        resource = "m-rows" if board == INV else "d-rows"
+        own = str(uuid4())
+        fields = ("note", "actual_quantity" if board == INV else "requested_quantity")
+        async with httpx.AsyncClient(
+            base_url=opts.url, verify=tls, headers={"Origin": opts.url, "Cookie": f"{COOKIE}={token}"}, timeout=5,
+        ) as api, connect(ws_origin + f"/api/ws/boards/{board}", ssl=tls, origin=opts.url,
+                         additional_headers={"Cookie": f"{COOKIE}={token}"}, max_queue=64) as socket:
+            ready = await asyncio.wait_for(socket.recv(), 10)
+            epoch = json.loads(ready)["epoch"]
+            init = perf_counter()
+            result = await api.get(f"/api/boards/{board}")
+            result.raise_for_status()
+            measurements["initial_api"].append(perf_counter() - init)
+            task = asyncio.create_task(receiver(socket, index, board))
+            sequence = 0
+            try:
+                await asyncio.wait_for(barrier.wait(), 15)
+                if not started:
+                    started = perf_counter()
+                await asyncio.sleep(random.random() * opts.interval)
+                while perf_counter() - started < opts.duration:
+                    sequence += 1
+                    counts["attempted"] += 1
+                    row_no = 0 if sequence % 3 == 0 else index % len(fixtures["rows"][board])
+                    record = fixtures["rows"][board][row_no]
+                    field = fields[(sequence // 3 + index) % len(fields)]
+                    value = (index * 10_000 + sequence) if field != "note" else f"load-{index}-{sequence}"
+                    key = (own, sequence)
+                    identity = {"clientId": own, "clientSeq": sequence}
+                    observed[(key, peer)] = True
+                    waiting[key] = perf_counter()
+                    try:
+                        response = await api.post(f"/api/boards/{board}/live/preview", json={
+                            **identity, "resource": resource, "recordId": record, "field": field,
+                            "value": value, "epoch": epoch,
+                        })
+                        response.raise_for_status()
+                        await asyncio.sleep(.15)
+                        timestamp = perf_counter()
+                        result = await api.post(f"/api/boards/{board}/live/commit", json=identity)
+                        result.raise_for_status()
+                        returned = result.json()
+                        measurements["commit"].append(perf_counter() - timestamp + .15)
+                        counts["applied" if returned["applied"] else "conflict"] += 1
+                        subject = (board, record, field)
+                        if returned["applied"] and returned["revision"] > latest.get(subject, (0, None))[0]:
+                            latest[subject] = (returned["revision"], value)
+                        if returned["applied"]:
+                            for _ in range(12):
+                                observed_hint = hint_observed.get((board, peer), 0)
+                                if observed_hint >= timestamp:
+                                    measurements["changed_hint"].append(observed_hint - timestamp)
+                                    break
+                                await asyncio.sleep(.05)
+                    except httpx.HTTPError as exc:
+                        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "transport"
+                        counts[f"error_{status}"] += 1
+                    finally:
+                        waiting.pop(key, None)
+                        observed.pop((key, peer), None)
+                    await asyncio.sleep(opts.interval)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    await asyncio.gather(*(editor(index, token) for index, token in enumerate(fixtures["tokens"][:opts.clients])))
+    async with httpx.AsyncClient(base_url=opts.url, verify=tls,
+                                 headers={"Cookie": f"{COOKIE}={fixtures['tokens'][0]}"}) as api:
+        for board, table in ((DRINK, "dtable_rows"), (INV, "mtable_rows")):
+            response = await api.get(f"/api/boards/{board}")
+            response.raise_for_status()
+            rows = {row["id"]: row for row in response.json()[table]}
+            counts["field_comparisons"] += sum(1 for key in latest if key[0] == board)
+            counts["unexpected_final_values"] += sum(
+                rows[record][field] != value for (key, record, field), (_, value) in latest.items() if key == board
+            )
+    print(json.dumps({"clients": opts.clients, "seconds": opts.duration, "interval_seconds": opts.interval,
+                      "counts": counts, **{key: stats(values) for key, values in measurements.items()}}, indent=2))
+    achieved = counts["applied"] + counts["conflict"]
+    if (achieved < 0.99 * counts["attempted"] or counts["unexpected_final_values"] or
+            len(measurements["preview_peer"]) < 0.99 * achieved or
+            stats(measurements["preview_peer"]).get("p95_ms", math.inf) > 300 or
+            stats(measurements["commit"]).get("p95_ms", math.inf) > 2000):
+        raise SystemExit("Latency, delivery or consistency target was missed")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    setup = sub.add_parser("provision")
+    setup.add_argument("fixtures", type=Path)
+    setup.add_argument("--clients", type=int, default=50)
+    setup.add_argument("--isolated", required=True, choices=["synthetic"])
+    probe = sub.add_parser("run")
+    probe.add_argument("fixtures", type=Path)
+    probe.add_argument("--ca", type=Path, required=True)
+    probe.add_argument("--url", default="https://localhost:18443")
+    probe.add_argument("--clients", type=int, required=True, choices=[30, 50])
+    probe.add_argument("--duration", type=int, default=1800)
+    probe.add_argument("--interval", type=float, default=1.1)
+    opts = parser.parse_args()
+    if opts.command == "provision":
+        provision(opts.fixtures, opts.clients)
+    else:
+        asyncio.run(run(opts))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--duration", type=float, default=300)
-    parser.add_argument("--connections", type=int, default=50)
-    parser.add_argument("--editors", type=int, default=20)
-    parser.add_argument("--edits-per-editor-second", type=int, default=10)
-    args = parser.parse_args()
-    asyncio.run(run(
-        args.duration,
-        args.connections,
-        args.editors,
-        args.edits_per_editor_second,
-    ))
+    main()

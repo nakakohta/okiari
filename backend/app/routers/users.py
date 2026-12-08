@@ -4,7 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter
 
 from app.core.audit import write_audit_log
-from app.core.auth import AdminUser, AuthenticatedUser, invalidate_user_profile_cache
+from app.core.auth import AdminUser, AuthenticatedUser, revoke_user_sessions
 from app.core.db import (
     USER_SELECT,
     active_admin_count,
@@ -15,8 +15,10 @@ from app.core.db import (
 )
 from app.core.errors import conflict, forbidden
 from app.schemas.common import UserRead
-from app.schemas.users import UserCreate, UserRoleUpdate, UserStatusUpdate, UserUpdate
-from app.supabase_client import supabase
+from app.schemas.users import AdminPasswordReset, UserCreate, UserRoleUpdate, UserStatusUpdate, UserUpdate
+from app.core.repository import repository
+from app.core.postgres import execute
+from app.core.passwords import hash_password
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -25,39 +27,9 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _auth_user_exists(user_id: str) -> bool:
-    try:
-        response = supabase.auth.admin.get_user_by_id(user_id)
-    except Exception:
-        return False
-    return getattr(response, "user", None) is not None
-
-
-def _create_auth_user(email: str, password: str) -> str:
-    response = supabase.auth.admin.create_user(
-        {
-            "email": email,
-            "password": password,
-            "email_confirm": True,
-        }
-    )
-    auth_user = getattr(response, "user", None)
-    auth_user_id = getattr(auth_user, "id", None)
-    if not auth_user_id:
-        raise conflict("Auth user could not be created")
-    return str(auth_user_id)
-
-
-def _delete_auth_user(user_id: str) -> None:
-    try:
-        supabase.auth.admin.delete_user(user_id)
-    except Exception:
-        pass
-
-
 def _ensure_unique_email(email: str, exclude_id: str | None = None) -> None:
     response = (
-        supabase.table("app_users")
+        repository.table("app_users")
         .select("id")
         .eq("email", email)
         .maybe_single()
@@ -97,7 +69,7 @@ def _would_remove_last_active_admin(user: dict, new_role_id: int | None = None, 
 @router.get("", response_model=list[UserRead])
 def read_users(_: AdminUser) -> list[dict]:
     return (
-        supabase.table("app_users")
+        repository.table("app_users")
         .select(USER_SELECT)
         .order("created_at", desc=True)
         .execute()
@@ -116,37 +88,21 @@ def read_user(user_id: UUID, current_user: AuthenticatedUser) -> dict:
 
 @router.post("", response_model=UserRead, status_code=201)
 def create_user(payload: UserCreate, current_user: AdminUser) -> dict:
-    email = str(payload.email)
+    email = str(payload.email).lower()
     require_role(payload.role_id)
-    auth_user_created = False
-
-    if payload.id:
-        user_id = str(payload.id)
-        if not _auth_user_exists(user_id):
-            raise conflict("Auth user not found")
-        _ensure_unique_user(user_id, email)
-    else:
-        _ensure_unique_email(email)
-        if not payload.password:
-            raise conflict("Password is required when creating a new auth user")
-        user_id = _create_auth_user(email, payload.password)
-        auth_user_created = True
-
-    insert_payload = payload.model_dump(mode="json", exclude={"password"})
-    insert_payload["id"] = user_id
-    try:
-        created = response_single(
-            supabase.table("app_users")
-            .insert(insert_payload)
-            .select(USER_SELECT)
-            .execute(),
-            "User was created but could not be read",
-        )
-    except Exception:
-        if auth_user_created:
-            _delete_auth_user(user_id)
-        raise
-
+    _ensure_unique_email(email)
+    if payload.id is not None or not payload.password:
+        raise conflict("A password is required to create a new local identity")
+    user_id = str(execute(
+        "INSERT INTO local_identities (password_hash) VALUES (%s) RETURNING id",
+        (hash_password(payload.password.get_secret_value()),),
+    )[0]["id"])
+    insert_payload = payload.model_dump(mode="json", exclude={"password", "id"})
+    insert_payload.update(id=user_id, email=email)
+    created = response_single(
+        repository.table("app_users").insert(insert_payload).select(USER_SELECT).execute(),
+        "User was created but could not be read",
+    )
     write_audit_log(
         actor_user_id=current_user.auth_user_id,
         target_table="app_users",
@@ -167,11 +123,12 @@ def update_user(user_id: UUID, payload: UserUpdate, current_user: AdminUser) -> 
         return before
 
     if "email" in updates:
+        updates["email"] = updates["email"].lower()
         _ensure_unique_user(user_id_str, updates["email"], exclude_id=user_id_str)
 
     updates["updated_at"] = _now()
     after = response_single(
-        supabase.table("app_users")
+        repository.table("app_users")
         .update(updates)
         .eq("id", user_id_str)
         .select(USER_SELECT)
@@ -186,7 +143,7 @@ def update_user(user_id: UUID, payload: UserUpdate, current_user: AdminUser) -> 
         before=before,
         after=after,
     )
-    invalidate_user_profile_cache(user_id_str)
+    revoke_user_sessions(user_id_str)
     return after
 
 
@@ -201,7 +158,7 @@ def update_user_role(user_id: UUID, payload: UserRoleUpdate, current_user: Admin
         raise conflict("Cannot remove the last active admin user")
 
     after = response_single(
-        supabase.table("app_users")
+        repository.table("app_users")
         .update({"role_id": new_role_id, "updated_at": _now()})
         .eq("id", user_id_str)
         .select(USER_SELECT)
@@ -216,7 +173,7 @@ def update_user_role(user_id: UUID, payload: UserRoleUpdate, current_user: Admin
         before=before,
         after=after,
     )
-    invalidate_user_profile_cache(user_id_str)
+    revoke_user_sessions(user_id_str)
     return after
 
 
@@ -229,7 +186,7 @@ def update_user_status(user_id: UUID, payload: UserStatusUpdate, current_user: A
         raise conflict("Cannot deactivate the last active admin user")
 
     after = response_single(
-        supabase.table("app_users")
+        repository.table("app_users")
         .update({"is_active": payload.is_active, "updated_at": _now()})
         .eq("id", user_id_str)
         .select(USER_SELECT)
@@ -244,5 +201,15 @@ def update_user_status(user_id: UUID, payload: UserStatusUpdate, current_user: A
         before=before,
         after=after,
     )
-    invalidate_user_profile_cache(user_id_str)
+    revoke_user_sessions(user_id_str)
     return after
+
+
+@router.post("/{user_id}/password-reset", status_code=204)
+def reset_password(user_id: UUID, payload: AdminPasswordReset, current_user: AdminUser) -> None:
+    require_user_profile(str(user_id))
+    execute("UPDATE local_identities SET password_hash = %s, must_change_password = true WHERE id = %s",
+            (hash_password(payload.password.get_secret_value()), user_id))
+    revoke_user_sessions(str(user_id))
+    write_audit_log(actor_user_id=current_user.auth_user_id, target_table="app_users",
+                    target_id=str(user_id), action="reset_password", before=None, after=None)

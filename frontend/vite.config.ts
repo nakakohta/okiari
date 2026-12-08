@@ -7,6 +7,15 @@ import vueDevTools from 'vite-plugin-vue-devtools'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [vue(), vueDevTools()],
+  server: {
+    proxy: {
+      '/api': {
+        target: process.env.OKIARI_PROXY_TARGET || 'http://127.0.0.1:18000',
+        ws: true,
+        rewrite: path => path.replace(/^\/api(?=\/)/, ''),
+      },
+    },
+  },
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

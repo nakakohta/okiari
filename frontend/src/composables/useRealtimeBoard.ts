@@ -15,7 +15,6 @@ export function useRealtimeBoard<T extends { board: SharedBoard; store_scope?: s
   board: BoardKey,
   data: Ref<T | null>,
   reconcile: (change: BoardChange) => void,
-  viewStores?: () => number[],
 ) {
   const realtimeState = ref<RealtimeConnectionState>('connecting')
   let snapshotRevision: number | undefined
@@ -91,7 +90,7 @@ export function useRealtimeBoard<T extends { board: SharedBoard; store_scope?: s
   }, (state) => {
     realtimeState.value = state
     requestSync()
-  }, viewStores)
+  })
 
   onMounted(() => {
     scheduleSync(5_000)

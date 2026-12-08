@@ -5,6 +5,8 @@ import { useAuthStore } from '@/stores/auth'
 
 const email = ref('')
 const password = ref('')
+const newPassword = ref('')
+const changing = ref(false)
 const errorMessage = ref('')
 
 const router = useRouter()
@@ -16,6 +18,7 @@ async function handleLogin() {
   const result = await auth.login(email.value, password.value)
 
   if (result.success) {
+    if (auth.mustChangePassword) return
     const requestedRedirect = typeof route.query.redirect === 'string' ? route.query.redirect : ''
     const redirect = requestedRedirect.startsWith('/') && !requestedRedirect.startsWith('//')
       ? requestedRedirect
@@ -25,6 +28,21 @@ async function handleLogin() {
   }
 
   errorMessage.value = result.error || 'ログインできませんでした'
+}
+
+async function handlePasswordChange() {
+  errorMessage.value = ''
+  changing.value = true
+  try {
+    await auth.changePassword(password.value, newPassword.value)
+    password.value = ''
+    newPassword.value = ''
+    await router.replace('/dashboard')
+  } catch {
+    errorMessage.value = 'パスワードを変更できませんでした。入力を確認してください。'
+  } finally {
+    changing.value = false
+  }
 }
 </script>
 
@@ -39,10 +57,22 @@ async function handleLogin() {
 
     <main class="login-card-container">
       <section class="login-card">
-        <h2>ログイン</h2>
-        <p>登録済みのメールアドレスとパスワードでログインしてください。</p>
+        <h2>{{ auth.mustChangePassword ? 'パスワードの変更' : 'ログイン' }}</h2>
+        <p v-if="!auth.mustChangePassword">登録済みのメールアドレスとパスワードでログインしてください。</p>
 
-        <form class="login-form" @submit.prevent="handleLogin">
+        <form v-if="auth.mustChangePassword" class="login-form" @submit.prevent="handlePasswordChange">
+          <label>
+            現在のパスワード
+            <input v-model="password" type="password" autocomplete="current-password" required />
+          </label>
+          <label>
+            新しいパスワード（12文字以上）
+            <input v-model="newPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required />
+          </label>
+          <p v-if="errorMessage" role="alert" class="error">{{ errorMessage }}</p>
+          <button type="submit" :disabled="changing">パスワードを変更</button>
+        </form>
+        <form v-else class="login-form" @submit.prevent="handleLogin">
           <label>
             メールアドレス
             <input v-model="email" type="email" autocomplete="email" placeholder="example@mail.com" required />

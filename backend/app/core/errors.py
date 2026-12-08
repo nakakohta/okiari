@@ -17,5 +17,5 @@ def forbidden(detail: str = "Forbidden") -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
-def unauthorized(detail: str = "Invalid or missing access token") -> HTTPException:
+def unauthorized(detail: str = "Invalid credentials or expired session") -> HTTPException:
     return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)

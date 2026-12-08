@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import AppHeader from '@/components/AppHeader.vue'
 import Sidebar from '@/components/AppSidebar.vue'
 import { reportService } from '@/lib/services'
+import { businessDate } from '@/lib/businessDate'
 import type { InventoryCheck, MealReport, RestockReport } from '@/lib/types'
 
 const loading = ref(false)
@@ -12,23 +13,23 @@ const meals = ref<MealReport[]>([])
 const refills = ref<RestockReport[]>([])
 const inventoryChecks = ref<InventoryCheck[]>([])
 
-const today = new Date().toISOString().slice(0, 10)
+const today = ref(businessDate(new Date()))
 
 const todayMealTotal = computed(() =>
   meals.value
-    .filter((report) => report.report_date === today)
+    .filter((report) => report.report_date === today.value)
     .reduce((sum, report) => sum + report.quantity, 0),
 )
 
 const todayRefillCount = computed(() =>
   refills.value.filter(
-    (report) => report.requested_at.slice(0, 10) === today,
+    (report) => businessDate(new Date(report.requested_at)) === today.value,
   ).length,
 )
 
 const todayInventoryCount = computed(() =>
   inventoryChecks.value.filter(
-    (report) => report.check_date === today,
+    (report) => report.check_date === today.value,
   ).length,
 )
 
@@ -58,6 +59,7 @@ const recentActivities = computed(() =>
 )
 
 async function load() {
+  today.value = businessDate(new Date())
   loading.value = true
   errorMessage.value = ''
 

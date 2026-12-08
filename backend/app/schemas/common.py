@@ -31,3 +31,4 @@ class MeResponse(BaseModel):
     user: UserRead
     role: RoleRead
     store_assignments: list[dict] = Field(default_factory=list)
+    must_change_password: bool = False

@@ -18,6 +18,8 @@ export interface LiveFieldChange {
   field: string
   value: unknown
   revision: number
+  epoch?: number
+  ttl?: number
   clientId: string
   clientSeq: number
   relations?: LiveFieldRelations
@@ -85,24 +87,34 @@ async function preserveActiveSelection(key: string, before: unknown, after: unkn
   )
 }
 
-export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> | void, viewStores?: () => number[]) {
-  const clientId = crypto.randomUUID()
+function editorId() {
+  if (crypto.randomUUID) return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = ((bytes[6] ?? 0) & 15) | 64
+  bytes[8] = ((bytes[8] ?? 0) & 63) | 128
+  const hex = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
+export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> | void) {
+  const clientId = editorId()
   const lastChange = shallowRef<LiveFieldChange | null>(null)
   const handlers = new Set<FieldHandler>()
   const revisions = new Map<string, number>()
-  const committed = new Map<string, { time: number; value: unknown }>()
+  const committed = new Map<string, { revision: number; value: unknown }>()
   const values = new Map<string, unknown>()
   const pending = new Map<string, PendingEdit>()
-  const deferred = new Map<string, LiveFieldChange>()
+  const remoteTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const reservations = new WeakMap<LiveFieldChange, Promise<number>>()
   const queued = new Map<string, LiveFieldChange>()
   const previewing = new Set<string>()
   const composing = new Set<string>()
   const saving = new Set<string>()
-  const cellIds = new Map<string, number>()
   let clientSeq = 0
   let ready = false
   let disposed = false
-  let revision = 0
+  let epoch: number | undefined
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
   let previewTimer: ReturnType<typeof setTimeout> | undefined
   let previewDelay = 0
 
@@ -114,18 +126,42 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
     void preserveActiveSelection(key, before, change.value)
   }
 
+  function refreshSoon() {
+    if (disposed || refreshTimer !== undefined) return
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined
+      void refresh()
+    }, 50)
+  }
+
   function processChange(change: LiveFieldChange) {
     if (!change || change.type !== 'field_changed' || change.clientId === clientId) return
     const key = fieldKey(change.resource, change.recordId, change.field, change.relations)
-    if (change.revision <= Math.max(revisions.get(key) ?? 0, committed.get(key)?.time ?? 0)) return
+    if (change.revision <= (revisions.get(key) ?? 0)) return
     revisions.set(key, change.revision)
-    revision = Math.max(revision, change.revision)
-    const outstanding = pending.get(key)
-    if (outstanding || composing.has(key)) {
-      if (!outstanding || change.revision > outstanding.change.revision) deferred.set(key, change)
-      return
-    }
+    if (pending.has(key) || composing.has(key) ||
+        (document.activeElement as HTMLElement | null)?.dataset?.liveField === key) return
     apply(change, key)
+    clearTimeout(remoteTimers.get(key))
+    remoteTimers.set(key, setTimeout(() => {
+      remoteTimers.delete(key)
+      if (pending.has(key) || composing.has(key)) return
+      if (values.delete(key)) refreshSoon()
+    }, change.ttl ?? 2500))
+  }
+
+  function reserve(change: LiveFieldChange) {
+    const existing = reservations.get(change)
+    if (existing) return existing
+    if (!change.epoch) return Promise.reject(new Error('Realtime socket is unavailable'))
+    const { type: _type, revision: _revision, ...preview } = change
+    if (numericFields.has(preview.field) && preview.value !== '') preview.value = normalizePostgresInteger(preview.value)
+    const request = boardService.preview(board, preview).then(reply => reply.revision).catch(error => {
+      reservations.delete(change)
+      throw error
+    })
+    reservations.set(change, request)
+    return request
   }
 
   function sendPreviews() {
@@ -135,12 +171,10 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       if (previewing.has(key)) continue
       queued.delete(key)
       previewing.add(key)
-      const { type: _type, ...preview } = change
-      if (numericFields.has(preview.field) && preview.value !== '') preview.value = normalizePostgresInteger(preview.value)
-      let delay = 100
-      void boardService.preview(board, preview).catch((error: unknown) => {
+      let delay = 75
+      void reserve(change).catch((error: unknown) => {
         const status = isAxiosError(error) ? error.response?.status : undefined
-        if (status === undefined || status === 429 || status >= 500) delay = 2_000
+        if (status === undefined || status === 429 || status >= 500) delay = 1_000
       }).finally(() => {
         previewing.delete(key)
         if (disposed) return
@@ -156,54 +190,37 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   }
 
   async function persist(key: string, edit: PendingEdit) {
-    // A slow earlier request must not arrive after a newer request for this
-    // field. Other fields remain independent.
     if (saving.has(key) || pending.get(key) !== edit || composing.has(key)) return
     saving.add(key)
     const { change } = edit
     const value = numericFields.has(change.field) ? normalizePostgresInteger(change.value) : change.value
     try {
-      if (change.resource === 'md-cells' && change.relations) {
-        const recordId = cellIds.get(key) ?? change.recordId
-        if (recordId > 0) {
-          await boardService.update(board, change.resource, recordId, { [change.field]: value })
-        } else {
-          const created = await boardService.create<{ id: number }>(board, change.resource, {
-            ...change.relations,
-            [change.field]: value,
-          })
-          change.recordId = created.id
-          cellIds.set(key, created.id)
-        }
-      } else {
-        await boardService.update(board, change.resource, change.recordId, { [change.field]: value })
-      }
-      if (pending.get(key) === edit) pending.delete(key)
+      await reserve(change)
+      if (pending.get(key) !== edit) return
+      const result = await boardService.commit(board, change.clientId, change.clientSeq)
+      if (pending.get(key) !== edit) return
+      pending.delete(key)
       if (queued.get(key) === change) queued.delete(key)
-      if (!pending.has(key) && !composing.has(key)) {
-        const held = deferred.get(key)
-        const canonical = committed.get(key)
-        if (held && held.revision > Math.max(change.revision, canonical?.time ?? 0)) {
-          apply(held, key)
-        } else if (canonical && canonical.time >= change.revision && values.has(key)) {
-          // A newer database event can arrive while this request is pending.
-          if (values.get(key) !== canonical.value) apply({ ...change, value: canonical.value }, key)
-          values.delete(key)
-        } else if (value !== change.value) {
-          apply({ ...change, value }, key)
-        }
-        deferred.delete(key)
+      const canonical = committed.get(key)
+      if (!result.applied || (canonical && canonical.revision >= result.boardRevision)) {
+        if (canonical) apply({ ...change, value: canonical.value }, key)
+        values.delete(key)
+        refreshSoon()
+      } else if (value !== change.value) {
+        apply({ ...change, value }, key)
       }
     } catch (error) {
       const status = isAxiosError(error) ? error.response?.status : undefined
-      if (edit.failures === 0) console.error(`Live field persistence failed for ${key}`, status)
       if (pending.get(key) === edit) {
-        if (status && status < 500 && ![408, 425, 429].includes(status)) {
-          cancelMatching((candidate) => candidate === key)
-          if (!disposed) void refresh()
-        } else if (!disposed) {
-          const delay = 1_000 * 2 ** Math.min(edit.failures++, 5)
-          edit.timer = setTimeout(() => void persist(key, edit), delay)
+        const retryable = status === undefined || status >= 500 || [408, 425, 429].includes(status)
+        if (!disposed && retryable && edit.failures < 4 && change.epoch) {
+          edit.timer = setTimeout(() => void persist(key, edit), 500 * 2 ** edit.failures++)
+        } else {
+          cancelMatching(candidate => candidate === key)
+          if (!disposed) {
+            window.dispatchEvent(new CustomEvent('okiari-save-failed'))
+            refreshSoon()
+          }
         }
       }
     } finally {
@@ -223,7 +240,12 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
       pending.delete(key)
     }
     for (const key of composing) if (predicate(key)) composing.delete(key)
-    for (const collection of [revisions, committed, values, deferred, queued, cellIds]) {
+    for (const [key, timer] of remoteTimers) {
+      if (!predicate(key)) continue
+      clearTimeout(timer)
+      remoteTimers.delete(key)
+    }
+    for (const collection of [revisions, committed, values, queued]) {
       for (const key of collection.keys()) if (predicate(key)) collection.delete(key)
     }
   }
@@ -240,13 +262,13 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
         recordId,
         field,
         value,
-        revision: revision = Math.max(Date.now() * 1_000, revision + 1),
+        revision: 0,
+        epoch,
         clientId,
         clientSeq: sequence,
         ...(relations ? { relations } : {}),
       }
       values.set(key, value)
-      revisions.set(key, change.revision)
       if (preview) {
         composing.add(key)
         pending.delete(key)
@@ -301,14 +323,14 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
         } else context.cancel(resource, record.id)
         return
       }
-      const time = typeof record.updated_at === 'string' ? Date.parse(record.updated_at) * 1_000 : 0
       for (const [field, value] of Object.entries(record)) {
         const key = fieldKey(resource, record.id, field, relations)
         if (!revisions.has(key) && !values.has(key)) continue
-        if (time && value !== change.oldRecord?.[field]) committed.set(key, { time, value })
-        const replacesPreview = !pending.has(key) && (committed.get(key)?.time ?? 0) >= (revisions.get(key) ?? 0)
-        if (!composing.has(key) && (values.get(key) === value || replacesPreview)) {
+        if (value !== change.oldRecord?.[field]) committed.set(key, { revision: change.revision, value })
+        if (!composing.has(key) && (values.get(key) === value || !pending.has(key))) {
           values.delete(key)
+          clearTimeout(remoteTimers.get(key))
+          remoteTimers.delete(key)
         }
       }
     },
@@ -331,14 +353,23 @@ export function provideLiveBoard(board: BoardKey, refresh: () => Promise<void> |
   }
 
   provide(liveBoardKey, context)
-  useBoardChannels(board, 'field_changed', (payload) => processChange(payload as LiveFieldChange), (state) => {
+  useBoardChannels(board, 'field_changed', (payload) => processChange(payload as LiveFieldChange), (state, nextEpoch) => {
     ready = state === 'connected'
-    sendPreviews()
-  }, viewStores)
+    epoch = nextEpoch
+    if (!ready) {
+      for (const [key, timer] of remoteTimers) {
+        clearTimeout(timer)
+        if (!pending.has(key) && !composing.has(key)) values.delete(key)
+      }
+      remoteTimers.clear()
+    } else sendPreviews()
+  })
   onUnmounted(() => {
     disposed = true
     ready = false
     clearTimeout(previewTimer)
+    clearTimeout(refreshTimer)
+    for (const timer of remoteTimers.values()) clearTimeout(timer)
     queued.clear()
     for (const [key, edit] of pending) {
       clearTimeout(edit.timer)

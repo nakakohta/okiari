@@ -1,4 +1,6 @@
-const channels: Array<MockChannel> = []
+const channels = new Set<{ receive: (event: Record<string, unknown>) => void }>()
+const reservations = new Map<string, Record<string, unknown>>()
+let revision = 0
 export const listeners = new Set<() => void>()
 export const writes: Array<Record<string, unknown>> = []
 export const records = [
@@ -7,20 +9,26 @@ export const records = [
   { id: 2, board_id: 1, store_id: 1, scope: 'drink', item_name: '行2', max_quantity: 0, requested_quantity: 0, note: '', status: 'pending', sort_order: 1 },
 ]
 let nextId = 3
-class MockChannel {
-  handler: ((message: unknown) => void) | null = null
-  on(_type: string, _filter: unknown, handler: (message: unknown) => void) { this.handler = handler; return this }
-  subscribe(handler: (status: string) => void) { queueMicrotask(() => handler('SUBSCRIBED')); return this }
-}
-export const supabase = {
-  auth: { getSession: async () => ({ data: { session: null } }) },
-  realtime: { setAuth: async () => {} },
-  channel: () => { const channel = new MockChannel(); channels.push(channel); return channel },
-  removeChannel: async () => {},
+export function subscribeRealtime(_path: string, subscriber: {
+  receive: (event: Record<string, unknown>) => void
+  connection: (state: string, epoch?: number) => void
+}) {
+  channels.add(subscriber)
+  queueMicrotask(() => subscriber.connection('connected', 1))
+  return () => channels.delete(subscriber)
 }
 export const boardService = {
   async preview(_board: string, payload: Record<string, unknown>) {
-    channels.forEach(peer => peer.handler?.({ payload: { ...payload, type: 'field_changed' } }))
+    const order = ++revision
+    reservations.set(`${payload.clientId}:${payload.clientSeq}`, payload)
+    channels.forEach(peer => peer.receive({ ...payload, type: 'field_changed', revision: order }))
+    return { revision: order }
+  },
+  async commit(board: string, clientId: string, sequence: number) {
+    const edit = reservations.get(`${clientId}:${sequence}`)
+    if (!edit) throw new Error('Test edit was not previewed')
+    const row = await this.update(board, String(edit.resource), Number(edit.recordId), { [String(edit.field)]: edit.value })
+    return { applied: true, boardRevision: revision, recordId: row?.id }
   },
   async update(_board: string, _resource: string, id: number, values: Record<string, unknown>) {
     const record = records.find(row => row.id === id)

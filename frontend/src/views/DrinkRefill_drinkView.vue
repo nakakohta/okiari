@@ -57,9 +57,8 @@ const rowsByScope = computed<Map<string, DTableRow[]>>((previous) => groupByScop
 const locksByScope = computed<Map<string, DTableLock[]>>((previous) => groupByScope(data.value?.dtable_locks ?? noLocks, previous))
 function rows(storeId: number, scope: 'drink' | 'consumable') { return rowsByScope.value.get(`${storeId}:${scope}`) ?? noRows }
 function locks(storeId: number, scope: 'drink' | 'consumable') { return locksByScope.value.get(`${storeId}:${scope}`) ?? noLocks }
-const viewStores = () => activeStores.value.map((store) => store.id)
-const live = provideLiveBoard('drink-refill', () => load(true), viewStores)
-const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('drink-refill', data, live.reconcile, viewStores)
+const live = provideLiveBoard('drink-refill', () => load(true))
+const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('drink-refill', data, live.reconcile)
 onMounted(load)
 </script>
 

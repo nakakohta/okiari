@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from app.supabase_client import supabase
+from app.core.repository import repository
 
 
 def write_audit_log(
@@ -22,4 +22,4 @@ def write_audit_log(
         "after_data": after,
         "created_at": datetime.now(UTC).isoformat(),
     }
-    supabase.table("audit_logs").insert(payload).execute()
+    repository.table("audit_logs").insert(payload).execute()

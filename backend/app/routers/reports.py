@@ -17,7 +17,7 @@ from app.schemas.business import (
     RestockReportUpdate,
     RestockStatusUpdate,
 )
-from app.supabase_client import supabase
+from app.core.repository import repository
 
 router = APIRouter(tags=["reports"])
 
@@ -52,7 +52,7 @@ def _now() -> str:
 
 def _require_product(product_id: int, category: str) -> None:
     response = (
-        supabase.table("products")
+        repository.table("products")
         .select("id")
         .eq("id", product_id)
         .eq("category", category)
@@ -67,7 +67,7 @@ def _require_product(product_id: int, category: str) -> None:
 
 def _require_store(store_id: int) -> None:
     response = (
-        supabase.table("stores")
+        repository.table("stores")
         .select("id")
         .eq("id", store_id)
         .eq("is_active", True)
@@ -85,7 +85,7 @@ def _allowed_store_ids(current_user: AuthenticatedUser, *, edit: bool = False) -
 
     permission_column = "can_edit" if edit else "can_view"
     response = (
-        supabase.table("user_store_assignments")
+        repository.table("user_store_assignments")
         .select("store_id")
         .eq("user_id", current_user.auth_user_id)
         .eq(permission_column, True)
@@ -103,7 +103,7 @@ def _require_store_access(current_user: AuthenticatedUser, store_id: int, *, edi
 
 def _require_report_row(table: str, report_id: int) -> dict:
     response = (
-        supabase.table(table)
+        repository.table(table)
         .select("id,store_id")
         .eq("id", report_id)
         .maybe_single()
@@ -117,7 +117,7 @@ def _require_report_row(table: str, report_id: int) -> dict:
 
 def _current_inventory_quantity(store_id: int, product_id: int) -> int:
     response = (
-        supabase.table("inventories")
+        repository.table("inventories")
         .select("quantity")
         .eq("store_id", store_id)
         .eq("product_id", product_id)
@@ -130,7 +130,7 @@ def _current_inventory_quantity(store_id: int, product_id: int) -> int:
 
 def _replace_inventory(store_id: int, product_id: int, quantity: int, user_id: str) -> None:
     response = (
-        supabase.table("inventories")
+        repository.table("inventories")
         .select("id")
         .eq("store_id", store_id)
         .eq("product_id", product_id)
@@ -140,9 +140,9 @@ def _replace_inventory(store_id: int, product_id: int, quantity: int, user_id: s
     existing = getattr(response, "data", None)
     payload = {"quantity": quantity, "updated_by": user_id, "updated_at": _now()}
     if existing:
-        supabase.table("inventories").update(payload).eq("id", existing["id"]).execute()
+        repository.table("inventories").update(payload).eq("id", existing["id"]).execute()
     else:
-        supabase.table("inventories").insert(
+        repository.table("inventories").insert(
             {
                 "store_id": store_id,
                 "product_id": product_id,
@@ -157,7 +157,7 @@ def read_meal_reports(current_user: AuthenticatedUser, report_date: date | None 
     if allowed_store_ids == []:
         return []
 
-    query = supabase.table("meal_reports").select(MEAL_SELECT)
+    query = repository.table("meal_reports").select(MEAL_SELECT)
     if allowed_store_ids is not None:
         query = query.in_("store_id", allowed_store_ids)
     if report_date is not None:
@@ -172,7 +172,7 @@ def create_meal_report(payload: MealReportCreate, current_user: BusinessEditorUs
     _require_store_access(current_user, payload.store_id, edit=True)
     _require_product(payload.product_id, "meal")
     created = response_single(
-        supabase.table("meal_reports")
+        repository.table("meal_reports")
         .insert({**payload.model_dump(mode="json"), "reported_by": current_user.auth_user_id})
         .select(MEAL_SELECT)
         .execute(),
@@ -193,7 +193,7 @@ def upsert_meal_report(payload: MealReportCreate, current_user: BusinessEditorUs
         "updated_at": _now(),
     }
     response = (
-        supabase.table("meal_reports")
+        repository.table("meal_reports")
         .upsert(values, on_conflict="report_date,store_id,product_id")
         .select(MEAL_SELECT)
         .execute()
@@ -218,7 +218,7 @@ def update_meal_report(
     updates["reported_by"] = current_user.auth_user_id
     updates["updated_at"] = _now()
     return response_single(
-        supabase.table("meal_reports")
+        repository.table("meal_reports")
         .update(updates)
         .eq("id", report_id)
         .select(MEAL_SELECT)
@@ -232,7 +232,7 @@ def read_drink_refills(current_user: AuthenticatedUser) -> list[dict]:
     allowed_store_ids = _allowed_store_ids(current_user)
     if allowed_store_ids == []:
         return []
-    query = supabase.table("restock_reports").select(RESTOCK_SELECT)
+    query = repository.table("restock_reports").select(RESTOCK_SELECT)
     if allowed_store_ids is not None:
         query = query.in_("store_id", allowed_store_ids)
     return query.order("requested_at", desc=True).limit(500).execute().data or []
@@ -244,7 +244,7 @@ def create_drink_refill(payload: RestockReportCreate, current_user: BusinessEdit
     _require_store_access(current_user, payload.store_id, edit=True)
     _require_product(payload.product_id, "drink")
     created = response_single(
-        supabase.table("restock_reports")
+        repository.table("restock_reports")
         .insert({**payload.model_dump(mode="json"), "requested_by": current_user.auth_user_id})
         .select(RESTOCK_SELECT)
         .execute(),
@@ -266,7 +266,7 @@ def update_drink_refill_status(report_id: int, payload: RestockStatusUpdate, cur
         updates["completed_by"] = None
 
     updated = response_single(
-        supabase.table("restock_reports")
+        repository.table("restock_reports")
         .update(updates)
         .eq("id", report_id)
         .select(RESTOCK_SELECT)
@@ -300,7 +300,7 @@ def update_drink_refill(
     updates["updated_at"] = _now()
 
     return response_single(
-        supabase.table("restock_reports")
+        repository.table("restock_reports")
         .update(updates)
         .eq("id", report_id)
         .select(RESTOCK_SELECT)
@@ -314,7 +314,7 @@ def read_inventory_checks(current_user: AuthenticatedUser) -> list[dict]:
     allowed_store_ids = _allowed_store_ids(current_user)
     if allowed_store_ids == []:
         return []
-    query = supabase.table("inventory_checks").select(INVENTORY_CHECK_SELECT)
+    query = repository.table("inventory_checks").select(INVENTORY_CHECK_SELECT)
     if allowed_store_ids is not None:
         query = query.in_("store_id", allowed_store_ids)
     return query.order("check_date", desc=True).order("created_at", desc=True).limit(500).execute().data or []
@@ -334,7 +334,7 @@ def create_inventory_check(payload: InventoryCheckCreate, current_user: Business
     insert_payload["expected_quantity"] = expected_quantity
     insert_payload["checked_by"] = current_user.auth_user_id
     created = response_single(
-        supabase.table("inventory_checks")
+        repository.table("inventory_checks")
         .insert(insert_payload)
         .select(INVENTORY_CHECK_SELECT)
         .execute(),
@@ -363,7 +363,7 @@ def update_inventory_check(
     updates["updated_at"] = _now()
 
     updated = response_single(
-        supabase.table("inventory_checks")
+        repository.table("inventory_checks")
         .update(updates)
         .eq("id", report_id)
         .select(INVENTORY_CHECK_SELECT)
@@ -385,7 +385,7 @@ def read_inventories(current_user: AuthenticatedUser) -> list[dict]:
     allowed_store_ids = _allowed_store_ids(current_user)
     if allowed_store_ids == []:
         return []
-    query = supabase.table("inventories").select(INVENTORY_SELECT)
+    query = repository.table("inventories").select(INVENTORY_SELECT)
     if allowed_store_ids is not None:
         query = query.in_("store_id", allowed_store_ids)
     return query.order("updated_at", desc=True).limit(500).execute().data or []
