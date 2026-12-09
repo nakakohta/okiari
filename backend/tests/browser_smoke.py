@@ -12,7 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 
 
 ROUTES = ("/dashboard", "/meal-report-drink", "/meal-report-food", "/drink-supply-drink",
-          "/drink-supply-pop", "/inventory", "/user-management", "/permissions")
+          "/drink-supply-pop", "/inventory", "/user-management", "/user-management/add", "/permissions")
 ROW_FIELD = 'input[data-live-field^="d-rows:"][data-live-field$=":note"]'
 
 
@@ -30,6 +30,61 @@ def frame_presented(page):
     page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
 
 
+def refill_table(page, title="ドリンク補充"):
+    store = page.locator(".store-section").filter(
+        has=page.get_by_role("heading", name="ドリンク売店", exact=True)
+    )
+    return store.locator(".d-table").filter(has=page.get_by_role("heading", name=title, exact=True))
+
+
+def check_refill_operations(left, right):
+    tables = [refill_table(page) for page in (left, right)]
+    for page, table in zip((left, right), tables):
+        expect(table).to_be_visible()
+        expect(refill_table(page, "消耗品補充")).to_be_visible()
+        expect(page.get_by_role("link", name="ドリンク売店", exact=True)).to_be_visible()
+        expect(table.locator(ROW_FIELD).first).to_be_visible()
+
+    path = "/api/boards/drink-refill"
+    with left.expect_response(lambda response: response.url.endswith(path + "/d-rows")
+                              and response.request.method == "POST" and response.status == 201) as added:
+        tables[0].get_by_role("button", name="＋行追加", exact=True).click()
+    record = added.value.json()
+    assert record["scope"] == "drink"
+    selector = f'[data-live-field="d-rows:{record["id"]}:note"]'
+    row_fields = [table.locator(selector) for table in tables]
+    for field in row_fields:
+        expect(field).to_be_visible()
+    expect(refill_table(right, "消耗品補充").locator(selector)).to_have_count(0)
+
+    marker = f"自動保存 {uuid4().hex[:8]}"
+    with left.expect_response(lambda response: response.url.endswith(path + "/live/commit")
+                              and response.status == 200):
+        row_fields[0].fill(marker)
+    expect(row_fields[1]).to_have_value(marker)
+    right.reload()
+    expect(row_fields[1]).to_have_value(marker)
+
+    def note_lock(table):
+        return table.get_by_role("columnheader", name=re.compile("備考")).get_by_role("button")
+
+    note_lock(tables[0]).click()
+    for field in row_fields:
+        expect(field).to_be_disabled()
+    expect(note_lock(refill_table(right, "消耗品補充"))).to_have_text("🔓")
+    note_lock(tables[0]).click()
+    for field in row_fields:
+        expect(field).to_be_enabled()
+
+    left.once("dialog", lambda dialog: dialog.accept())
+    row_fields[0].locator("xpath=ancestor::tr").get_by_role("button", name="削除", exact=True).click()
+    for field in row_fields:
+        expect(field).to_have_count(0)
+    right.reload()
+    expect(tables[1].locator(ROW_FIELD).first).to_be_visible()
+    expect(row_fields[1]).to_have_count(0)
+
+
 def browser_timings(left, right, url, count):
     path = url + "/drink-supply-drink"
     ws_url = url.replace("https://", "wss://", 1) + "/api/ws/boards/drink-refill"
@@ -44,8 +99,8 @@ def browser_timings(left, right, url, count):
         server.on_message(forward)
 
     right.route_web_socket(ws_url, confirmed_values_only)
-    source = left.locator(ROW_FIELD).first
-    peer = right.locator(ROW_FIELD).first
+    source = refill_table(left).locator(ROW_FIELD).first
+    peer = refill_table(right).locator(ROW_FIELD).first
     connected = right.get_by_text("● リアルタイム接続中")
     timings = {"initial_render": [], "confirmed_render": [], "reconnect_render": []}
 
@@ -155,12 +210,11 @@ def main():
             page.goto(args.url + "/drink-supply-drink")
             expect(page.get_by_text("● リアルタイム接続中")).to_be_visible()
 
-        field_a = left.locator(ROW_FIELD).first
-        field_b = right.locator(ROW_FIELD).first
-        expect(left.locator(".d-table").first).to_be_visible()
-        if not field_a.count():
-            left.get_by_role("button", name="＋行追加", exact=True).first.click()
-            expect(field_a).to_be_visible()
+        check_refill_operations(left, right)
+        field_a = refill_table(left).locator(ROW_FIELD).first
+        field_b = refill_table(right).locator(ROW_FIELD).first
+        left.screenshot(path=str(args.output / "desktop.png"), full_page=True)
+        right.screenshot(path=str(args.output / "mobile-emulation.png"), full_page=True)
         committed = field_b.input_value()
         abandoned = f"未確定 {uuid4().hex[:8]}"
         marker = f"共同編集中 {uuid4().hex[:8]}"
@@ -192,7 +246,11 @@ def main():
             field_a.blur()
         right.reload()
         expect(field_b).to_have_value(marker)
-        assert right.locator(".table-wrap").first.evaluate("table => table.scrollWidth > table.clientWidth")
+        scrollbox = refill_table(right).locator(".table-wrap")
+        assert scrollbox.evaluate("""table => {
+            table.scrollLeft = table.scrollWidth;
+            return table.scrollWidth > table.clientWidth && table.scrollLeft > 0;
+        }""")
         right.evaluate("window.okiariTestSockets.forEach(socket => socket.close())")
         right.context.set_offline(True)
         expect(right.get_by_text("● 再接続中")).to_be_visible()
@@ -249,8 +307,6 @@ def main():
             }""", completed)
             field_a.blur()
         expect(field_a).to_have_value(latest)
-        left.screenshot(path=str(args.output / "desktop.png"), full_page=True)
-        right.screenshot(path=str(args.output / "mobile-emulation.png"), full_page=True)
         if args.performance_samples:
             timings = browser_timings(left, right, args.url, args.performance_samples)
             (args.output / "performance.json").write_text(json.dumps(timings, indent=2) + "\n", encoding="utf-8")
@@ -261,6 +317,7 @@ def main():
         assert not errors, f"Unexpected browser errors: {errors}"
         browser.close()
     print(f"Passed desktop {args.channel} and mobile emulation; navigation, IME preview, expiry, offline draft and IME conflict")
+    print("Passed drink and consumable rendering, row creation, autosave, column locks and row deletion across clients")
     print(f"One browser reconnect and refetch sample: {recovery_ms:.0f} ms")
 
 

@@ -67,10 +67,10 @@ onMounted(load)
     <AppHeader title="ドリンク補充" description="入力内容は自動保存され、同じ表を開いているユーザーへ反映されます。" />
     <div class="store-menu"><div class="menu-head"><h2>売店一覧</h2><span :class="['realtime',realtimeState]">{{ realtimeState === 'connected' ? '● リアルタイム接続中' : '● 再接続中' }}</span></div><nav><template v-for="store in activeStores" :key="store.id"><a v-if="store.name !== 'フード売店'" :href="`#store-${store.id}`">{{ store.name }}</a></template></nav></div>
     <p v-if="errorMessage" class="error">{{ errorMessage }}</p><p v-if="loading" class="muted">読み込み中...</p>
-    <template v-for="store in activeStores" :Key="store.id">
+    <template v-for="store in activeStores" :key="store.id">
       <section v-if="store.name !== 'フード売店'" :id="`store-${store.id}`" class="store-section">
         <h2>{{ store.name }}</h2>
-        <!-- <DTable title="ドリンク補充" :store-id="store.id" scope="drink" :rows="rows(store.id,'drink')" :locks="locks(store.id,'drink')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" /> -->
+        <DTable title="ドリンク補充" :store-id="store.id" scope="drink" :rows="rows(store.id,'drink')" :locks="locks(store.id,'drink')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" />
         <DTable title="消耗品補充" :store-id="store.id" scope="consumable" :rows="rows(store.id,'consumable')" :locks="locks(store.id,'consumable')" :readonly="!auth.canEditStore(store.id)" :can-manage-locks="auth.canManageLocks" :can-delete="auth.canManage" @refresh="load(true)" @error="errorMessage = $event" />
       </section>
     </template>
