@@ -65,7 +65,7 @@ async function drop(targetId: number) {
   try { await boardService.reorder('meal-food', 'mf-sections', ordered.map((section) => section.id)); await load(true) }
   catch { errorMessage.value = '売店の並び順を保存できませんでした。' }
 }
-const live = provideLiveBoard('meal-food', () => load(true))
+const live = provideLiveBoard('meal-food', () => load(true), () => data.value?.board.revision)
 const { realtimeState, acceptSnapshot, acceptCreated, snapshotVersion } = useRealtimeBoard('meal-food', data, live.reconcile)
 onMounted(load)
 </script>
@@ -88,7 +88,6 @@ onMounted(load)
         <div class="section-left">:
           <span
           class="grip"
-          style="cursor: grab;"
           @mousedown="draggableId = section.id"
           @mouseup="draggableId = null"
           >⠿</span><select :value="section.store_id ?? ''" :disabled="!section.store_id || !auth.canEditStore(section.store_id)" @change="changeStore(section,$event)"><option v-for="store in availableStores" :key="store.id" :value="store.id">{{ store.name }}</option></select></div><button v-if="auth.canManage" class="delete" @click="removeSection(section)">削除</button></div>

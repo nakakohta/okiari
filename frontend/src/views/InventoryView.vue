@@ -24,7 +24,7 @@ async function load(silent = false) {
   } catch { errorMessage.value = '棚卸表を取得できませんでした。' }
   finally { if (!silent) loading.value = false }
 }
-const live = provideLiveBoard('inventory', () => load(true))
+const live = provideLiveBoard('inventory', () => load(true), () => data.value?.board.revision)
 const { realtimeState, acceptSnapshot, snapshotVersion } = useRealtimeBoard('inventory', data, live.reconcile)
 onMounted(load)
 </script>

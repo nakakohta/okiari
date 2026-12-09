@@ -6,19 +6,19 @@ from app.core.db import BASIC_ROLE_CODES, ROLE_SELECT, require_role, response_si
 from app.core.errors import conflict
 from app.schemas.common import RoleRead
 from app.schemas.roles import RoleCreate, RoleUpdate
-from app.supabase_client import supabase
+from app.core.repository import repository
 
 router = APIRouter(prefix="/roles", tags=["roles"])
 
 
 def _referenced_user_count(role_id: int) -> int:
-    users = supabase.table("app_users").select("id").eq("role_id", role_id).execute().data or []
+    users = repository.table("app_users").select("id").eq("role_id", role_id).execute().data or []
     return len(users)
 
 
 def _ensure_unique_role_code(code: str, exclude_id: int | None = None) -> None:
     response = (
-        supabase.table("app_roles")
+        repository.table("app_roles")
         .select("id")
         .eq("code", code)
         .maybe_single()
@@ -32,7 +32,7 @@ def _ensure_unique_role_code(code: str, exclude_id: int | None = None) -> None:
 @router.get("", response_model=list[RoleRead])
 def read_roles(_: AdminOrLeaderUser) -> list[dict]:
     return (
-        supabase.table("app_roles")
+        repository.table("app_roles")
         .select(ROLE_SELECT)
         .order("created_at", desc=True)
         .execute()
@@ -50,7 +50,7 @@ def read_role(role_id: int, _: AdminOrLeaderUser) -> dict:
 def create_role(payload: RoleCreate, current_user: AdminUser) -> dict:
     _ensure_unique_role_code(payload.code)
     created = response_single(
-        supabase.table("app_roles")
+        repository.table("app_roles")
         .insert(payload.model_dump(mode="json"))
         .select(ROLE_SELECT)
         .execute(),
@@ -82,7 +82,7 @@ def update_role(role_id: int, payload: RoleUpdate, current_user: AdminUser) -> d
         _ensure_unique_role_code(new_code, exclude_id=role_id)
 
     after = response_single(
-        supabase.table("app_roles")
+        repository.table("app_roles")
         .update(updates)
         .eq("id", role_id)
         .select(ROLE_SELECT)
@@ -110,7 +110,7 @@ def delete_role(role_id: int, current_user: AdminUser) -> None:
     if _referenced_user_count(role_id) > 0:
         raise conflict("Role is referenced by app_users")
 
-    supabase.table("app_roles").delete().eq("id", role_id).execute()
+    repository.table("app_roles").delete().eq("id", role_id).execute()
     write_audit_log(
         actor_user_id=current_user.auth_user_id,
         target_table="app_roles",

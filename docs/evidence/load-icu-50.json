@@ -1,0 +1,36 @@
+{
+  "clients": 50,
+  "seconds": 120,
+  "interval_seconds": 1.1,
+  "counts": {
+    "attempted": 3579,
+    "applied": 3480,
+    "conflict": 99,
+    "field_comparisons": 26,
+    "unexpected_final_values": 0
+  },
+  "initial_api": {
+    "n": 50,
+    "p50_ms": 731.42,
+    "p95_ms": 802.06,
+    "p99_ms": 818.28
+  },
+  "preview_peer": {
+    "n": 2745,
+    "p50_ms": 71.82,
+    "p95_ms": 659.31,
+    "p99_ms": 1158.4
+  },
+  "commit": {
+    "n": 3579,
+    "p50_ms": 215.38,
+    "p95_ms": 629.31,
+    "p99_ms": 956.72
+  },
+  "changed_hint": {
+    "n": 2675,
+    "p50_ms": 67.41,
+    "p95_ms": 372.48,
+    "p99_ms": 663.06
+  }
+}

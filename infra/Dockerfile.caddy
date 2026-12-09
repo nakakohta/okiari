@@ -1,0 +1,9 @@
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+RUN apk add --no-cache --upgrade \
+    apk-tools=3.0.11-r0 libapk=3.0.11-r0 \
+    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 zlib=1.4-r0 zstd-libs=1.6.0-r1 \
+    && addgroup -g 10002 okiari-caddy \
+    && adduser -D -H -u 10002 -G okiari-caddy okiari-caddy \
+    && chown -R 10002:10002 /data /config
+USER 10002:10002

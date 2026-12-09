@@ -1,21 +1,112 @@
+x-log: &log
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 services:
-  backend:
+  db:
+    image: okiari-postgres-pg:17.12-r2
     build:
-      context: ./backend
-    env_file: .env
-    expose:
-      - "8000"
+      context: ./infra
+      dockerfile: Dockerfile.postgres
+    environment:
+      POSTGRES_DB: okiari
+      POSTGRES_USER: okiari_owner
+      POSTGRES_INITDB_ARGS: --locale-provider=icu --icu-locale=en-US --locale=C.UTF-8 --encoding=UTF8
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_owner
+    secrets: [db_owner]
+    volumes:
+      - postgres17_alpine_data:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U okiari_owner -d okiari"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
+    logging: *log
+    shm_size: 128m
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=40", "-c", "timezone=UTC"]
+
+  migrate:
+    image: okiari-backend-pg:${OKIARI_IMAGE_TAG:-local}
+    build: ./backend
+    command: ["python", "-m", "app.manage", "migrate"]
+    environment:
+      DATABASE_URL: postgresql://okiari_owner@db/okiari
+      OKIARI_ENV: production
+      PGPASSWORD_FILE: /run/secrets/db_owner
+      APP_DB_USER: okiari_app
+      APP_DB_PASSWORD_FILE: /run/secrets/db_app
+    secrets: [db_owner, db_app]
+    networks: [database]
+    depends_on:
+      db:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *log
+
+  backend:
+    image: okiari-backend-pg:${OKIARI_IMAGE_TAG:-local}
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql://okiari_app@db/okiari
+      PGPASSWORD_FILE: /run/secrets/db_app
+      OKIARI_ENV: production
+      PUBLIC_ORIGINS: ${PUBLIC_ORIGINS:?Set the HTTPS application origin}
+      FORWARDED_ALLOW_IPS: ${OKIARI_NGINX_IP:-172.30.174.10}
+    secrets: [db_app]
+    networks: [web, database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 8
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    logging: *log
 
   frontend:
+    image: okiari-frontend-pg:${OKIARI_IMAGE_TAG:-local}
     build:
       context: ./frontend
       dockerfile: Dockerfile.prod
-      args:
-        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:?Set VITE_SUPABASE_URL in .env}
-        VITE_SUPABASE_PUBLISHABLE_KEY: ${VITE_SUPABASE_PUBLISHABLE_KEY:?Set VITE_SUPABASE_PUBLISHABLE_KEY in .env}
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
-      - "127.0.0.1:${APP_PORT:-8080}:80"
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    networks:
+      web:
+        ipv4_address: ${OKIARI_NGINX_IP:-172.30.174.10}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
+    logging: *log
+
+networks:
+  web:
+    ipam:
+      config:
+        - subnet: ${OKIARI_WEB_SUBNET:-172.30.174.0/24}
+  database:
+    internal: true
+
+volumes:
+  postgres17_alpine_data:
+
+secrets:
+  db_owner:
+    file: ${DB_OWNER_PASSWORD_FILE:?Set a path to the database owner password file}
+  db_app:
+    file: ${DB_APP_PASSWORD_FILE:?Set a path to the application database password file}

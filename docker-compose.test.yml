@@ -1,0 +1,34 @@
+# Apply after docker-compose.prod.yml. Use a separate project and synthetic credentials.
+services:
+  db:
+    cpus: 1.4
+    mem_limit: 1g
+  migrate:
+    cpus: 1
+    mem_limit: 512m
+  backend:
+    cpus: 1.8
+    mem_limit: 1536m
+  frontend:
+    cpus: 0.4
+    mem_limit: 256m
+  caddy:
+    image: okiari-caddy-pg:2.11.9-r1
+    build:
+      context: ./infra
+      dockerfile: Dockerfile.caddy
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile"]
+    environment:
+      OKIARI_TEST_TLS_PORT: ${OKIARI_TEST_TLS_PORT:-18443}
+    ports:
+      - "127.0.0.1:${OKIARI_TEST_TLS_PORT:-18443}:${OKIARI_TEST_TLS_PORT:-18443}"
+    networks: [web]
+    volumes:
+      - ./infra/Caddyfile.test:/etc/caddy/Caddyfile:ro
+      - test_caddy_data:/data
+    cpus: 0.4
+    mem_limit: 256m
+    depends_on: [frontend]
+
+volumes:
+  test_caddy_data:

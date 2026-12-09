@@ -1,0 +1,38 @@
+{
+  "run": "isolated TLS benchmark before batching delivery across bursts",
+  "clients": 50,
+  "seconds": 120,
+  "interval_seconds": 1.1,
+  "counts": {
+    "attempted": 3349,
+    "applied": 3197,
+    "conflict": 143,
+    "error_503": 9,
+    "field_comparisons": 26,
+    "unexpected_final_values": 0
+  },
+  "initial_api": {
+    "n": 50,
+    "p50_ms": 571.65,
+    "p95_ms": 647.82,
+    "p99_ms": 659.01
+  },
+  "preview_peer": {
+    "n": 3115,
+    "p50_ms": 120.1,
+    "p95_ms": 1063.33,
+    "p99_ms": 2227.61
+  },
+  "commit": {
+    "n": 3340,
+    "p50_ms": 292.12,
+    "p95_ms": 699.4,
+    "p99_ms": 3833.86
+  },
+  "changed_hint": {
+    "n": 3093,
+    "p50_ms": 98.98,
+    "p95_ms": 802.95,
+    "p99_ms": 3816.9
+  }
+}

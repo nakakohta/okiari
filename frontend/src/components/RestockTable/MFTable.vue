@@ -164,13 +164,17 @@ onBeforeUnmount(() => {
   autosave.stop()
 })
 
-const unsubscribeLive = live?.subscribe((change) => {
+const unsubscribeLive = live?.subscribe((change, restoreCommitted) => {
   if (change.resource === 'mf-rows' && ['icon', 'item_name', 'subtext', 'note'].includes(change.field)) {
     const row = localRows.value.find((item) => item.id === change.recordId)
-    if (row) (row as unknown as Record<string, unknown>)[change.field] = change.value
+    const field = change.field as RowField
+    const committed = restoreCommitted ? props.rows.find((item) => item.id === change.recordId) : undefined
+    if (row && (!restoreCommitted || committed)) row[field] = (committed ? committed[field] : change.value) as never
   } else if (change.resource === 'mf-containers' && ['name', 'quantity'].includes(change.field)) {
     const container = localContainers.value.find((item) => item.id === change.recordId)
-    if (container) (container as unknown as Record<string, unknown>)[change.field] = change.value
+    const field = change.field as ContainerField
+    const committed = restoreCommitted ? props.containers.find((item) => item.id === change.recordId) : undefined
+    if (container && (!restoreCommitted || committed)) container[field] = (committed ? committed[field] : change.value) as never
   }
 })
 </script>

@@ -1,0 +1,182 @@
+{
+  "measured_revision": "bb5ffe12323a73ce5bb0da7c06429b407f8511d1",
+  "configuration": "Isolated localhost TLS, 4 vCPU and 3 GiB Compose service limits, 120 seconds per sequential run",
+  "client_observation": "One designated peer per attempted edit. A changed hint is not a confirmed rendered value.",
+  "runs": [
+    {
+      "clients": 30,
+      "seconds": 120,
+      "interval_seconds": 1.1,
+      "preview_observation_seconds": 2,
+      "counts": {
+        "attempted": 2615,
+        "preview_accepted": 2615,
+        "applied": 2560,
+        "preview_within_previous_window": 2615,
+        "conflict": 55,
+        "field_comparisons": 26,
+        "unexpected_final_values": 0
+      },
+      "initial_api": {
+        "n": 30,
+        "p50_ms": 512.41,
+        "p95_ms": 552.34,
+        "p99_ms": 588.99
+      },
+      "preview_peer": {
+        "n": 2615,
+        "p50_ms": 46.39,
+        "p95_ms": 114.33,
+        "p99_ms": 231.94
+      },
+      "commit": {
+        "n": 2615,
+        "p50_ms": 194.18,
+        "p95_ms": 272.38,
+        "p99_ms": 376.17
+      },
+      "changed_hint": {
+        "n": 2560,
+        "p50_ms": 50.11,
+        "p95_ms": 115.49,
+        "p99_ms": 209.07
+      },
+      "preview_rate_percent_of_attempted": 100.0,
+      "completed_or_conflict_rate_percent": 100.0,
+      "instrumented_backend": false,
+      "outcome": "Pass"
+    },
+    {
+      "clients": 50,
+      "seconds": 120,
+      "interval_seconds": 1.1,
+      "preview_observation_seconds": 2,
+      "counts": {
+        "attempted": 2944,
+        "preview_accepted": 2933,
+        "applied": 2841,
+        "preview_within_previous_window": 638,
+        "conflict": 89,
+        "preview_after_previous_window": 2,
+        "ws_close_1013": 29,
+        "error_503": 14,
+        "ws_close_1011": 21,
+        "field_comparisons": 26,
+        "unexpected_final_values": 0
+      },
+      "initial_api": {
+        "n": 50,
+        "p50_ms": 538.4,
+        "p95_ms": 591.18,
+        "p99_ms": 592.4
+      },
+      "preview_peer": {
+        "n": 640,
+        "p50_ms": 386.79,
+        "p95_ms": 639.36,
+        "p99_ms": 751.05
+      },
+      "commit": {
+        "n": 2930,
+        "p50_ms": 198.73,
+        "p95_ms": 573.83,
+        "p99_ms": 685.72
+      },
+      "changed_hint": {
+        "n": 585,
+        "p50_ms": 278.5,
+        "p95_ms": 451.2,
+        "p99_ms": 539.29
+      },
+      "preview_rate_percent_of_attempted": 21.67,
+      "completed_or_conflict_rate_percent": 99.52,
+      "instrumented_backend": false,
+      "outcome": "Fail"
+    },
+    {
+      "clients": 50,
+      "seconds": 120,
+      "interval_seconds": 1.1,
+      "preview_observation_seconds": 2,
+      "counts": {
+        "attempted": 3054,
+        "preview_accepted": 3042,
+        "applied": 2949,
+        "preview_within_previous_window": 1051,
+        "conflict": 67,
+        "preview_after_previous_window": 4,
+        "ws_close_1013": 13,
+        "ws_close_1011": 26,
+        "error_503": 38,
+        "field_comparisons": 26,
+        "unexpected_final_values": 0
+      },
+      "initial_api": {
+        "n": 50,
+        "p50_ms": 627.75,
+        "p95_ms": 723.37,
+        "p99_ms": 729.19
+      },
+      "preview_peer": {
+        "n": 1055,
+        "p50_ms": 70.5,
+        "p95_ms": 608.39,
+        "p99_ms": 796.77
+      },
+      "commit": {
+        "n": 3016,
+        "p50_ms": 200.48,
+        "p95_ms": 543.02,
+        "p99_ms": 707.3
+      },
+      "changed_hint": {
+        "n": 1017,
+        "p50_ms": 67.59,
+        "p95_ms": 415.3,
+        "p99_ms": 503.71
+      },
+      "preview_rate_percent_of_attempted": 34.41,
+      "completed_or_conflict_rate_percent": 98.76,
+      "instrumented_backend": true,
+      "outcome": "Fail"
+    }
+  ],
+  "resource_samples_first_two_runs": {
+    "n": 18,
+    "service_peaks": {
+      "db": {
+        "cpu_percent_one_core": 22.05,
+        "memory_mib": 143.7
+      },
+      "backend": {
+        "cpu_percent_one_core": 116.23,
+        "memory_mib": 61.78
+      },
+      "frontend": {
+        "cpu_percent_one_core": 12.18,
+        "memory_mib": 7.098
+      },
+      "caddy": {
+        "cpu_percent_one_core": 22.15,
+        "memory_mib": 43.36
+      }
+    },
+    "db_peaks": {
+      "connections": 14,
+      "active": 11,
+      "lock_waiters": 10,
+      "deadlocks": 0
+    }
+  },
+  "delivery_samples_instrumented_50": {
+    "n": 13,
+    "hub_queue_peak": 26,
+    "client_queue_peak": 32,
+    "hub_queue_full": 0,
+    "client_queue_full": 40,
+    "db_pool_peak_waiters": 41,
+    "event_loop_lag_ms_peak": 29.65,
+    "lock_unavailable_errors_in_api_log": 20,
+    "pool_timeouts_in_api_log": 15
+  }
+}

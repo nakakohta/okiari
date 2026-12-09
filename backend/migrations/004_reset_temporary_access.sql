@@ -1,0 +1,1 @@
+ALTER TABLE local_identities ADD COLUMN password_reset_expires_at timestamptz;

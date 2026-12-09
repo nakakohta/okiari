@@ -1,61 +1,38 @@
-from __future__ import annotations
+"""Authorize transient field previews and persist only explicitly committed edits."""
 
 import asyncio
-import base64
-import hashlib
-import hmac
+from collections import Counter
+from contextlib import suppress
+from dataclasses import dataclass, field as dataclass_field
 import json
 import logging
-import secrets
-import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field as dataclass_field
-from datetime import UTC, datetime
+import os
+from threading import Event, Lock
+from time import monotonic
 from typing import Any
+from uuid import UUID
 
-import httpx
+import psycopg
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, ConfigDict, Field
+from psycopg.types.json import Jsonb
+from psycopg_pool import PoolTimeout, TooManyRequests
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-from app.core.auth import AuthenticatedUser, BusinessEditorUser, CurrentUser
-from app.core.db import get_user_profile
-from app.core.errors import bad_request, forbidden, not_found
-from app.routers.collaborative import (
-    POSTGRES_INTEGER_MAX,
-    RESOURCE_TABLES,
-    ResourcePayload,
-    _active_rows,
-    _allowed_store_ids,
-    _board,
-    _meal_drink_cell_row,
-    _require_write,
-    _resource,
-    _row,
-    _validate_values,
-    create_resource,
-    update_resource,
+from app.core.auth import BusinessEditorUser, CurrentUser, SESSION_PATTERN, authenticate, cookie_name
+from app.core.errors import bad_request, conflict, forbidden, not_found
+from app.core.postgres import (
+    access_revision, connection_options, delivery_transaction, execute, lock_access, mark_access_change, transaction,
 )
-from app.supabase_client import broadcast_live_field, supabase
+from app.core.repository import repository
+from app.routers.collaborative import (
+    BOARD_TABLES, POSTGRES_INTEGER_MAX, _board, _inventory_replace, _meal_drink_cell_row,
+    _now, _require_write, _resource, _resource_store, _row, _validate_values,
+)
 
 router = APIRouter(tags=["live collaboration"])
 logger = logging.getLogger("uvicorn.error")
 
-TICKET_TTL_SECONDS = 60
-AUTH_RECHECK_SECONDS = 60
-LIVE_PERSIST_DELAY_SECONDS = 0.05
-CANONICAL_DELAY_SECONDS = 0.25
-CANONICAL_MAX_WAIT_SECONDS = 1.0
-# Locks/confirmation changes invalidate this cache immediately. A short cache
-# keeps permission lookups out of the character hot path while still detecting
-# out-of-band store-assignment changes well inside the 60-second recheck window.
-AUTHORIZATION_CACHE_SECONDS = 10.0
-# Keep live revisions above the durable board revision so a FastAPI restart after
-# clear/restore cannot make newly accepted events look older to connected clients.
-REVISION_EPOCH_SIZE = 1_000_000_000
-_ticket_secret = secrets.token_bytes(32)
-
-LIVE_FIELDS: dict[str, set[str]] = {
+LIVE_FIELDS = {
     "d-rows": {"item_name", "max_quantity", "requested_quantity", "note"},
     "md-rows": {"custom_booth"},
     "md-columns": {"title"},
@@ -65,957 +42,607 @@ LIVE_FIELDS: dict[str, set[str]] = {
     "m-rows": {"expected_quantity", "actual_quantity", "note"},
 }
 NUMERIC_FIELDS = {"max_quantity", "requested_quantity", "quantity", "expected_quantity", "actual_quantity"}
-MAX_FIELD_LENGTH = 10_000
-MAX_PREVIEW_CLOCK_SKEW = 300_000_000  # Revisions are measured in microseconds.
+REPORT_TABLES = {"restock_reports", "meal_reports", "inventory_checks", "inventories"}
+PREVIEW_TTL = 45
+DISPLAY_TTL_MS = 2500
+DELIVERY_AUTH_TTL = 0.10
+MAX_SOCKET_CLIENTS = 120
+MAX_SOCKET_CLIENTS_PER_IP = 50
+MAX_CONCURRENT_SOCKET_AUTH = 4
 
 
 class PreviewCell(BaseModel):
-    row_id: int = Field(strict=True, gt=0)
-    column_id: int = Field(strict=True, gt=0)
-
-
-class LiveFieldPreview(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    row_id: int = Field(strict=True, gt=0, lt=2**63)
+    column_id: int = Field(strict=True, gt=0, lt=2**63)
 
-    resource: str
-    recordId: int = Field(strict=True, ge=0)
-    field: str
-    value: str | int | None
-    revision: int = Field(strict=True, gt=0)
-    clientId: str = Field(min_length=1, max_length=100)
+
+class EditId(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clientId: UUID
     clientSeq: int = Field(strict=True, gt=0, le=POSTGRES_INTEGER_MAX)
+
+
+class LiveFieldPreview(EditId):
+    resource: str = Field(max_length=24)
+    recordId: int = Field(strict=True, ge=0, lt=2**63)
+    field: str = Field(max_length=32)
+    value: str | StrictInt | None
+    epoch: int = Field(strict=True, gt=0)
+    baseRevision: int | None = Field(default=None, strict=True, ge=0, lt=2**63)
     relations: PreviewCell | None = None
 
 
-def _b64encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
-def _b64decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-def _issue_ticket(user_id: str, board: str) -> str:
-    payload = _b64encode(json.dumps({
-        "sub": user_id,
-        "board": board,
-        "exp": int(time.time()) + TICKET_TTL_SECONDS,
-        "nonce": secrets.token_urlsafe(12),
-    }, separators=(",", ":")).encode())
-    signature = _b64encode(hmac.new(_ticket_secret, payload.encode(), hashlib.sha256).digest())
-    return f"{payload}.{signature}"
-
-
-def _verify_ticket(ticket: str, board: str) -> str:
-    try:
-        payload_part, signature_part = ticket.split(".", 1)
-        expected = hmac.new(_ticket_secret, payload_part.encode(), hashlib.sha256).digest()
-        if not hmac.compare_digest(expected, _b64decode(signature_part)):
-            raise ValueError
-        payload = json.loads(_b64decode(payload_part))
-        if payload.get("board") != board or int(payload.get("exp", 0)) <= int(time.time()):
-            raise ValueError
-        return str(payload["sub"])
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise forbidden("Invalid or expired collaboration ticket") from exc
-
-
-def _current_user(user_id: str) -> CurrentUser:
-    profile = get_user_profile(user_id)
-    if not profile or profile.get("is_active") is False:
-        raise forbidden("Inactive or unregistered user")
-    role = profile.get("role") or {}
-    if not role.get("code"):
-        raise forbidden("User role is not configured")
-    return CurrentUser(auth_user_id=user_id, profile=profile, role=role)
-
-
-def _canonical_value(field: str, value: Any) -> Any:
+def _canonical_value(field: str, value: Any) -> str | int:
     if field not in NUMERIC_FIELDS:
-        if not isinstance(value, str):
-            raise bad_request(f"{field} must be text")
-        if len(value) > MAX_FIELD_LENGTH:
-            raise bad_request("Input is too long")
+        if not isinstance(value, str) or len(value) > 10_000 or "\x00" in value:
+            raise bad_request(f"Invalid text value for {field}")
         return value
-    if value == "" or value is None:
+    if value in ("", None):
         return 0
-    if isinstance(value, bool):
-        raise bad_request(f"{field} must be an integer")
-    try:
-        number = int(value)
-    except (TypeError, ValueError) as exc:
-        raise bad_request(f"{field} must be an integer") from exc
-    if str(value).strip() not in {str(number), f"+{number}"} and not isinstance(value, int):
-        raise bad_request(f"{field} must be an integer")
-    if not 0 <= number <= POSTGRES_INTEGER_MAX:
-        raise bad_request(f"{field} must be between 0 and {POSTGRES_INTEGER_MAX}")
-    return number
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= POSTGRES_INTEGER_MAX:
+        raise bad_request(f"Invalid integer value for {field}")
+    return value
 
 
-def _resolve_edit(
-    board_key: str,
-    user: CurrentUser,
-    resource: str,
-    record_id: int,
-    field: str,
-    value: Any,
-    relations: dict[str, Any],
-) -> tuple[dict, dict, int, Any]:
-    table, _ = _resource(resource, board_key)
-    if field not in LIVE_FIELDS.get(resource, set()):
-        raise bad_request("This field does not support live editing")
-    canonical = _canonical_value(field, value)
-    board = _board(board_key)
-
-    if resource == "md-cells" and record_id <= 0:
-        row_id = relations.get("row_id")
-        column_id = relations.get("column_id")
-        if (
-            not isinstance(row_id, int) or isinstance(row_id, bool)
-            or not isinstance(column_id, int) or isinstance(column_id, bool)
-        ):
-            raise bad_request("Meal drink cell coordinates are required")
-        response = (
-            supabase.table("mdtable_cells").select("*")
-            .eq("board_id", board["id"]).eq("row_id", row_id).eq("column_id", column_id)
-            .maybe_single().execute()
-        )
-        existing = getattr(response, "data", None)
-        if not existing:
-            try:
-                existing = create_resource(
-                    board_key,
-                    resource,
-                    ResourcePayload(values={"row_id": row_id, "column_id": column_id, "value": canonical}),
-                    user,
-                )
-            except Exception:
-                response = (
-                    supabase.table("mdtable_cells").select("*")
-                    .eq("board_id", board["id"]).eq("row_id", row_id).eq("column_id", column_id)
-                    .maybe_single().execute()
-                )
-                existing = getattr(response, "data", None)
-                if not existing:
-                    raise
-        record_id = int(existing["id"])
-    else:
-        existing = _row(table, record_id)
-
-    if int(existing["board_id"]) != int(board["id"]) or existing.get("deleted_at"):
-        raise not_found("Row not found")
-    values = _validate_values(resource, {field: canonical}, create=False)
-    _require_write(user, resource, values, existing)
-    return board, existing, record_id, canonical
-
-
-@dataclass
-class LiveValue:
+@dataclass(frozen=True)
+class Target:
     board_id: int
-    resource: str
+    table: str
+    search: dict
+    field_key: str
+    scopes: list[str]
+    store_id: int | None
     record_id: int
-    field: str
-    value: Any
-    revision: int
-    updated_by: str
-    store_id: int | None = None
-
-    @property
-    def key(self) -> tuple[int, str, int, str]:
-        return (self.board_id, self.resource, self.record_id, self.field)
-
-    def message(self, *, client_id: str | None = None, client_seq: int | None = None) -> dict[str, Any]:
-        event = {
-            "type": "field_changed",
-            "resource": self.resource,
-            "recordId": self.record_id,
-            "field": self.field,
-            "value": self.value,
-            "revision": self.revision,
-            "actorId": self.updated_by,
-            "clientId": client_id,
-            "clientSeq": client_seq,
-        }
-        if self.store_id is not None:
-            event["storeId"] = self.store_id
-        return event
 
 
-@dataclass(eq=False)
-class Connection:
-    websocket: WebSocket
-    user: CurrentUser
-    send_lock: asyncio.Lock = dataclass_field(default_factory=asyncio.Lock)
-    view_store_ids: list[int] | None = None
-
-    def can_view(self, store_id: int | None) -> bool:
-        return self.view_store_ids is None or store_id in self.view_store_ids
-
-
-@dataclass
-class ReceiveLock:
-    lock: asyncio.Lock = dataclass_field(default_factory=asyncio.Lock)
-    users: int = 0
-
-
-class LiveCollaborationManager:
-    def __init__(self) -> None:
-        self._connections: dict[str, set[Connection]] = {}
-        self._values: dict[tuple[int, str, int, str], LiveValue] = {}
-        self._board_ids: dict[str, int] = {}
-        self._board_keys: dict[int, str] = {}
-        self._next_revision: dict[int, int] = {}
-        self._loaded_boards: set[int] = set()
-        self._receive_locks: dict[tuple[Any, ...], ReceiveLock] = {}
-        self._live_tasks: dict[tuple[int, str, int, str], asyncio.Task[None]] = {}
-        self._canonical_tasks: dict[tuple[int, str, int, str], asyncio.Task[None]] = {}
-        self._canonical_started: dict[tuple[int, str, int, str], float] = {}
-        self._canonical_due: dict[tuple[int, str, int, str], float] = {}
-        self._authorization_cache: dict[tuple[Any, ...], tuple[float, int, int, dict[str, int], int | None]] = {}
-        self._loop: asyncio.AbstractEventLoop | None = None
-
-    async def _load_board(self, board_key: str) -> int:
-        if board_key in self._board_ids:
-            return self._board_ids[board_key]
-        board = await asyncio.to_thread(_board, board_key)
-        board_id = int(board["id"])
-        self._board_ids[board_key] = board_id
-        self._board_keys[board_id] = board_key
-        if board_id in self._loaded_boards:
-            return board_id
-        response = await asyncio.to_thread(
-            lambda: supabase.table("board_live_fields").select("*").eq("board_id", board_id).execute()
-        )
-        maximum = 0
-        loaded: list[LiveValue] = []
-        items = getattr(response, "data", None) or []
-        store_by_record = {}
-        if board_key == "drink-refill" and items:
-            rows = await asyncio.to_thread(_active_rows, "dtable_rows", board_id)
-            store_by_record = {row["id"]: row["store_id"] for row in rows}
-        for item in items:
-            live = LiveValue(
-                board_id=board_id,
-                resource=item["resource"],
-                record_id=int(item["record_id"]),
-                field=item["field"],
-                value=item["value"],
-                revision=int(item["revision"]),
-                updated_by=str(item["updated_by"]),
-                store_id=store_by_record.get(int(item["record_id"])),
-            )
-            self._values[live.key] = live
-            loaded.append(live)
-            maximum = max(maximum, live.revision)
-        durable_floor = int(board.get("revision") or 0) * REVISION_EPOCH_SIZE
-        self._next_revision[board_id] = max(maximum, durable_floor)
-        self._loaded_boards.add(board_id)
-        for live in loaded:
-            self._schedule_canonical(board_key, live)
-        return board_id
-
-    async def connect(self, board_key: str, connection: Connection) -> None:
-        self._loop = asyncio.get_running_loop()
-        board_id = await self._load_board(board_key)
-        self._connections.setdefault(board_key, set()).add(connection)
-        logger.info(
-            "Collaboration room connected board=%s connections=%s",
-            board_key,
-            len(self._connections[board_key]),
-        )
-        values = [
-            item.message() for item in self._values.values()
-            if item.board_id == board_id and connection.can_view(item.store_id)
-        ]
-        await connection.websocket.send_json({"type": "sync", "values": values})
-
-    def disconnect(self, board_key: str, connection: Connection) -> None:
-        connections = self._connections.get(board_key)
-        if connections:
-            connections.discard(connection)
-            logger.info(
-                "Collaboration room disconnected board=%s connections=%s",
-                board_key,
-                len(connections),
-            )
-            if not connections:
-                self._connections.pop(board_key, None)
-
-    async def _broadcast(self, board_key: str, message: dict[str, Any]) -> None:
-        connections = list(self._connections.get(board_key, set()))
-        if board_key == "drink-refill" and message["type"] in {"field_changed", "field_persisted"}:
-            connections = [connection for connection in connections if connection.can_view(message.get("storeId"))]
-        if not connections:
-            return
-
-        async def send(connection: Connection) -> Connection | None:
-            try:
-                async with connection.send_lock:
-                    await asyncio.wait_for(connection.websocket.send_json(message), timeout=1.0)
-                return None
-            except Exception:
-                return connection
-
-        for stale in await asyncio.gather(*(send(connection) for connection in connections)):
-            if stale:
-                self.disconnect(board_key, stale)
-
-    def _schedule_live_persist(self, live: LiveValue) -> None:
-        current = self._live_tasks.get(live.key)
-        if current and not current.done():
-            return
-        self._live_tasks[live.key] = asyncio.create_task(self._persist_live(live.key))
-
-    async def _persist_live(self, key: tuple[int, str, int, str]) -> None:
-        await asyncio.sleep(LIVE_PERSIST_DELAY_SECONDS)
-        retry = 0
-        while True:
-            live = self._values.get(key)
-            if not live:
-                return
-            revision = live.revision
-            payload = {
-                "board_id": live.board_id,
-                "resource": live.resource,
-                "record_id": live.record_id,
-                "field": live.field,
-                "value": live.value,
-                "revision": revision,
-                "updated_by": live.updated_by,
-                "updated_at": datetime.now(UTC).isoformat(),
-            }
-            try:
-                await asyncio.to_thread(
-                    lambda: supabase.table("board_live_fields").upsert(
-                        payload, on_conflict="board_id,resource,record_id,field"
-                    ).execute()
-                )
-                board_key = self._board_keys.get(live.board_id)
-                if board_key:
-                    await self._broadcast(board_key, {
-                        "type": "field_persisted",
-                        "resource": live.resource,
-                        "recordId": live.record_id,
-                        "field": live.field,
-                        "revision": revision,
-                        **({"storeId": live.store_id} if live.store_id is not None else {}),
-                    })
-                retry = 0
-                current = self._values.get(key)
-                if current and current.revision == revision:
-                    return
-                await asyncio.sleep(LIVE_PERSIST_DELAY_SECONDS)
-            except Exception:
-                retry += 1
-                if retry == 1 or retry & (retry - 1) == 0:
-                    logger.exception(
-                        "Live-field persistence failed; retrying board_id=%s resource=%s record_id=%s field=%s retry=%s",
-                        key[0], key[1], key[2], key[3], retry,
-                    )
-                await asyncio.sleep(min(8.0, 2 ** min(retry, 3)))
-
-    def _schedule_canonical(self, board_key: str, live: LiveValue) -> None:
-        now = time.monotonic()
-        started = self._canonical_started.setdefault(live.key, now)
-        due = min(now + CANONICAL_DELAY_SECONDS, started + CANONICAL_MAX_WAIT_SECONDS)
-        self._canonical_due[live.key] = due
-        current = self._canonical_tasks.get(live.key)
-        if current and not current.done():
-            return
-        self._canonical_tasks[live.key] = asyncio.create_task(self._persist_canonical(board_key, live.key))
-
-    async def _persist_canonical(self, board_key: str, key: tuple[int, str, int, str]) -> None:
-        retry = 0
-        while True:
-            due = self._canonical_due.get(key)
-            if due is None:
-                return
-            await asyncio.sleep(max(0.0, due - time.monotonic()))
-            if self._canonical_due.get(key, 0) > time.monotonic():
-                continue
-            live = self._values.get(key)
-            if not live:
-                return
-            source_revision = live.revision
-            try:
-                canonical = _canonical_value(live.field, live.value)
-                if canonical != live.value:
-                    self._next_revision[live.board_id] += 1
-                    live = LiveValue(
-                        board_id=live.board_id,
-                        resource=live.resource,
-                        record_id=live.record_id,
-                        field=live.field,
-                        value=canonical,
-                        revision=self._next_revision[live.board_id],
-                        updated_by=live.updated_by,
-                        store_id=live.store_id,
-                    )
-                    self._values[key] = live
-                    self._schedule_live_persist(live)
-                    await self._broadcast(board_key, live.message())
-                    source_revision = live.revision
-                user = await asyncio.to_thread(_current_user, live.updated_by)
-                await asyncio.to_thread(
-                    update_resource,
-                    board_key,
-                    live.resource,
-                    live.record_id,
-                    ResourcePayload(values={live.field: canonical}),
-                    user,
-                )
-                if self._values.get(key) and self._values[key].revision == source_revision:
-                    self._canonical_started.pop(key, None)
-                    self._canonical_due.pop(key, None)
-                    self._canonical_tasks.pop(key, None)
-                    return
-                else:
-                    self._canonical_started[key] = time.monotonic()
-                    self._canonical_due[key] = time.monotonic() + CANONICAL_DELAY_SECONDS
-                    retry = 0
-                    continue
-            except Exception:
-                retry += 1
-                if retry == 1 or retry & (retry - 1) == 0:
-                    logger.exception(
-                        "Canonical-field persistence failed; retrying board=%s resource=%s record_id=%s field=%s retry=%s",
-                        board_key, key[1], key[2], key[3], retry,
-                    )
-                await asyncio.sleep(min(8.0, 2 ** min(retry, 3)))
-
-    @asynccontextmanager
-    async def _serialize_edit(self, key: tuple[Any, ...]) -> AsyncIterator[None]:
-        entry = self._receive_locks.get(key)
-        if entry is None:
-            entry = self._receive_locks[key] = ReceiveLock()
-        entry.users += 1
-        try:
-            async with entry.lock:
-                yield
-        finally:
-            entry.users -= 1
-            if not entry.users:
-                del self._receive_locks[key]
-
-    async def edit(self, board_key: str, connection: Connection, message: dict[str, Any]) -> None:
-        if message.get("board") != board_key:
-            raise bad_request("Live edit board does not match the connection")
-        resource = message.get("resource")
-        field = message.get("field")
-        record_id = message.get("recordId")
-        client_id = message.get("clientId")
-        client_seq = message.get("clientSeq")
-        if (
-            not isinstance(resource, str)
-            or not isinstance(field, str)
-            or field not in LIVE_FIELDS.get(resource, ())
-            or not isinstance(record_id, int)
-            or isinstance(record_id, bool)
-        ):
-            raise bad_request("Invalid live edit message")
-        if (
-            not isinstance(client_id, str)
-            or len(client_id) > 100
-            or not isinstance(client_seq, int)
-            or isinstance(client_seq, bool)
-            or not 1 <= client_seq <= POSTGRES_INTEGER_MAX
-        ):
-            raise bad_request("Invalid client sequence")
-        relations = {}
-        if resource == "md-cells" and record_id <= 0:
-            record_id = 0
-            coords = message.get("relations")
-            if not isinstance(coords, dict):
-                raise bad_request("Meal drink cell coordinates are required")
-            if all(type(coords.get(key)) is int and coords[key] > 0 for key in ("row_id", "column_id")):
-                relations = {key: coords[key] for key in ("row_id", "column_id")}
-        _canonical_value(field, message.get("value"))
-        logical_record = (
-            (relations.get("row_id"), relations.get("column_id"))
-            if resource == "md-cells" and relations.get("row_id") and relations.get("column_id")
-            else record_id
-        )
-        receive_key = (board_key, resource, logical_record, field)
-        async with self._serialize_edit(receive_key):
-            cache_key = (
-                connection.user.auth_user_id,
-                board_key,
-                resource,
-                record_id,
-                field,
-                relations.get("row_id"),
-                relations.get("column_id"),
-            )
-            cached = self._authorization_cache.get(cache_key)
-            if cached and cached[0] > time.monotonic():
-                _, board_id, record_id, relations, store_id = cached
-            else:
-                board, existing, record_id, _ = await asyncio.to_thread(
-                    _resolve_edit,
-                    board_key,
-                    connection.user,
-                    resource,
-                    record_id,
-                    field,
-                    message.get("value"),
-                    relations,
-                )
-                board_id = int(board["id"])
-                store_id = existing.get("store_id") if resource == "d-rows" else None
-                if resource == "md-cells":
-                    relations = {key: int(existing[key]) for key in ("row_id", "column_id")}
-                self._authorization_cache[cache_key] = (
-                    time.monotonic() + AUTHORIZATION_CACHE_SECONDS,
-                    board_id,
-                    record_id,
-                    relations,
-                    store_id,
-                )
-            key = (board_id, resource, record_id, field)
-            self._next_revision[board_id] = self._next_revision.get(board_id, 0) + 1
-            live = LiveValue(
-                board_id=board_id,
-                resource=resource,
-                record_id=record_id,
-                field=field,
-                value=message.get("value"),
-                revision=self._next_revision[board_id],
-                updated_by=connection.user.auth_user_id,
-                store_id=store_id,
-            )
-            self._values[key] = live
-            self._schedule_live_persist(live)
-            self._schedule_canonical(board_key, live)
-            event = live.message(client_id=client_id, client_seq=client_seq)
-            if relations:
-                event["relations"] = relations
-            await self._broadcast(board_key, event)
-
-    async def correction(self, board_key: str, connection: Connection, message: dict[str, Any]) -> dict[str, Any] | None:
-        resource = message.get("resource")
-        field = message.get("field")
-        record_id = message.get("recordId")
-        if (
-            not isinstance(resource, str)
-            or field not in LIVE_FIELDS.get(resource, set())
-            or not isinstance(record_id, int)
-            or isinstance(record_id, bool)
-        ):
-            return None
-        board_id = await self._load_board(board_key)
-        relations = message.get("relations") if isinstance(message.get("relations"), dict) else {}
-        if resource == "md-cells" and record_id <= 0:
-            row_id = relations.get("row_id")
-            column_id = relations.get("column_id")
-            if (
-                not isinstance(row_id, int) or isinstance(row_id, bool)
-                or not isinstance(column_id, int) or isinstance(column_id, bool)
-            ):
-                return None
-            response = await asyncio.to_thread(
-                lambda: supabase.table("mdtable_cells").select("id")
-                .eq("board_id", board_id).eq("row_id", row_id).eq("column_id", column_id)
-                .maybe_single().execute()
-            )
-            cell = getattr(response, "data", None)
-            if not cell:
-                return None
-            record_id = int(cell["id"])
-        key = (board_id, resource, record_id, field)
-        live = self._values.get(key)
-        if live:
-            if not connection.can_view(live.store_id):
-                return None
-            correction = live.message()
+def resolve(board_key: str, user: CurrentUser, payload: LiveFieldPreview, canonical: str | int,
+            *, board_id: int | None = None) -> Target:
+    table, _ = _resource(payload.resource, board_key)
+    if payload.field not in LIVE_FIELDS.get(payload.resource, ()):
+        raise bad_request("Unsupported live field")
+    board_id = _board(board_key)["id"] if board_id is None else board_id
+    values = _validate_values(payload.resource, {payload.field: canonical}, create=False)
+    resource = payload.resource
+    search = {"id": payload.recordId}
+    scopes = ["all", f"{resource}:{payload.recordId}"]
+    store_id = None
+    record_id = payload.recordId
+    if resource == "md-cells":
+        if payload.recordId:
+            existing = _row(table, payload.recordId)
+            search = {key: existing[key] for key in ("row_id", "column_id")}
+            if payload.relations and payload.relations.model_dump() != search:
+                raise bad_request("Cell coordinates do not match")
+        elif payload.relations:
+            search = payload.relations.model_dump()
+            existing = None
         else:
-            table = RESOURCE_TABLES[resource]
-            existing = await asyncio.to_thread(_row, table, record_id)
-            if int(existing["board_id"]) != board_id or existing.get("deleted_at"):
-                return None
-            if not connection.can_view(existing.get("store_id")):
-                return None
-            correction = {
-                "type": "field_changed",
-                "resource": resource,
-                "recordId": record_id,
-                "field": field,
-                "value": existing.get(field),
-                "revision": self._next_revision.get(board_id, 0),
-            }
-        if relations:
-            correction["relations"] = relations
-        return correction
+            raise bad_request("Cell coordinates are required")
+        cell_row = _meal_drink_cell_row(board_id, search)
+        _require_write(user, resource, {**search, **values}, existing, cell_row=cell_row)
+        store_id = _resource_store(resource, search, cell_row=cell_row)
+        record = f"{search['row_id']}:{search['column_id']}"
+        scopes += [f"md-rows:{search['row_id']}", f"md-columns:{search['column_id']}",
+                   f"floor:{cell_row['floor_group']}"]
+    else:
+        existing = _row(table, payload.recordId)
+        if existing["board_id"] != board_id or existing.get("deleted_at"):
+            raise not_found("Row not found")
+        _require_write(user, resource, values, existing)
+        store_id = _resource_store(resource, existing)
+        record = str(payload.recordId)
+        if resource == "d-rows":
+            scopes.append(f"store:{store_id}:{existing['scope']}")
+        elif resource in {"md-rows", "md-columns"}:
+            scopes.append(f"floor:{existing['floor_group']}")
+        elif resource == "mf-rows":
+            scopes.append(f"mf-sections:{existing['section_id']}")
+        elif resource == "mf-containers":
+            parent = _row("mftable_rows", existing["row_id"])
+            scopes.extend((f"mf-rows:{parent['id']}", f"mf-sections:{parent['section_id']}"))
+    field_key = f"{resource}:{record}:{payload.field}"
+    return Target(board_id, table, search, field_key, [*scopes, field_key], store_id, record_id)
 
-    async def reset_board(self, board_key: str, event_type: str = "board_reset") -> None:
-        board_id = await self._load_board(board_key)
-        for key in [key for key in self._values if key[0] == board_id]:
-            self._values.pop(key, None)
-            live_task = self._live_tasks.pop(key, None)
-            if live_task:
-                live_task.cancel()
-            task = self._canonical_tasks.pop(key, None)
-            if task:
-                task.cancel()
-            self._canonical_started.pop(key, None)
-            self._canonical_due.pop(key, None)
-        await self._broadcast(board_key, {"type": event_type})
 
-    async def remove_resources(
-        self,
-        board_key: str,
-        targets: set[tuple[str, int]],
-        resource: str,
-        record_id: int,
-        event_type: str = "structure_changed",
-        message_targets: list[dict[str, Any]] | None = None,
-    ) -> None:
-        board_id = await self._load_board(board_key)
-        for key in [
-            key for key in self._values
-            if key[0] == board_id and (key[1], key[2]) in targets
-        ]:
-            self._values.pop(key, None)
-            live_task = self._live_tasks.pop(key, None)
-            if live_task:
-                live_task.cancel()
-            task = self._canonical_tasks.pop(key, None)
-            if task:
-                task.cancel()
-            self._canonical_started.pop(key, None)
-            self._canonical_due.pop(key, None)
-        await self._broadcast(board_key, {
-            "type": event_type,
-            "resource": resource,
-            "recordId": record_id,
-            "targets": message_targets or [
-                {"resource": target_resource, "recordId": target_id}
-                for target_resource, target_id in sorted(targets)
-            ],
-        })
+def generation(target: Target) -> int:
+    return execute(
+        "SELECT coalesce(max(generation), 0) AS version FROM board_edit_barriers "
+        "WHERE board_id=%s AND scope=ANY(%s)", (target.board_id, target.scopes),
+    )[0]["version"]
 
-    def notify_reset(self, board_key: str, event_type: str = "board_reset") -> None:
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(self.reset_board(board_key, event_type))
-            )
 
-    def notify_resources_deleted(
-        self,
-        board_key: str,
-        targets: set[tuple[str, int]],
-        resource: str,
-        record_id: int,
-    ) -> None:
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(
-                    self.remove_resources(board_key, targets, resource, record_id)
-                )
-            )
+@dataclass(frozen=True)
+class Reservation:
+    payload: LiveFieldPreview
+    target: Target
+    generation: int
+    order: int
+    expires: float
 
-    async def reset_fields(
-        self,
-        board_key: str,
-        targets: set[tuple[str, int, str]],
-        message_targets: list[dict[str, Any]],
-    ) -> None:
-        board_id = await self._load_board(board_key)
-        for key in [
-            key for key in self._values
-            if key[0] == board_id and (key[1], key[2], key[3]) in targets
-        ]:
-            self._values.pop(key, None)
-            live_task = self._live_tasks.pop(key, None)
-            if live_task:
-                live_task.cancel()
-            canonical_task = self._canonical_tasks.pop(key, None)
-            if canonical_task:
-                canonical_task.cancel()
-            self._canonical_started.pop(key, None)
-            self._canonical_due.pop(key, None)
-        await self._broadcast(board_key, {
-            "type": "fields_reset",
-            "targets": message_targets,
-        })
 
-    def notify_fields_reset(
-        self,
-        board_key: str,
-        targets: set[tuple[str, int, str]],
-        message_targets: list[dict[str, Any]],
-    ) -> None:
-        if not targets or not self._loop or not self._loop.is_running():
-            return
-        self._loop.call_soon_threadsafe(
-            lambda: asyncio.create_task(
-                self.reset_fields(board_key, targets, message_targets)
-            )
+class Reservations:
+    def __init__(self):
+        self.epoch = 0
+        self.counter = 0
+        self.mutex = Lock()
+        self.reservations: dict[tuple, Reservation] = {}
+        self.streams: dict[tuple, dict[str, int]] = {}
+        self.rates: dict[bytes, tuple[float, int]] = {}
+        self.field_count = 0
+
+    def start(self):
+        with self.mutex:
+            self.reservations.clear()
+            self.rates.clear()
+        self.rotate()
+
+    def rotate(self):
+        epoch = execute("SELECT nextval('board_edit_epoch') AS epoch")[0]["epoch"]
+        with self.mutex:
+            self.epoch = epoch
+            self.counter = 0
+            self.streams.clear()
+            self.field_count = 0
+        return epoch
+
+    def limit(self, session: bytes) -> None:
+        with self.mutex:
+            now = monotonic()
+            start, count = self.rates.get(session, (now, 0))
+            if now - start >= 5:
+                start, count = now, 0
+            if count >= 80:
+                raise HTTPException(status_code=429, detail="Too many previews")
+            self.rates[session] = (start, count + 1)
+
+    def prune(self):
+        with self.mutex:
+            now = monotonic()
+            self.reservations = {k: v for k, v in self.reservations.items() if v.expires > now}
+            self.rates = {k: v for k, v in self.rates.items() if v[0] > now - 5}
+
+    def needs_rotation(self):
+        with self.mutex:
+            return len(self.streams) >= 2_000 or self.field_count >= 80_000
+
+    def accept(self, user: CurrentUser, payload: LiveFieldPreview, target: Target, version: int):
+        key = (user.session_id, payload.clientId, payload.clientSeq)
+        stream = key[:2]
+        with self.mutex:
+            replay = self.reservations.get(key)
+            if replay:
+                if replay.payload != payload or replay.expires <= monotonic():
+                    raise conflict("Edit has expired or changed")
+                return replay, False
+            if payload.epoch != self.epoch or not self.epoch:
+                raise conflict("Reconnect before starting an edit")
+            if stream not in self.streams and len(self.streams) >= 2500:
+                raise HTTPException(status_code=429, detail="Too many editor streams")
+            fields = self.streams.setdefault(stream, {})
+            field_key = f"{target.board_id}:{target.field_key}"
+            if payload.clientSeq <= fields.get(field_key, 0):
+                raise conflict("A newer edit already exists")
+            new_field = field_key not in fields
+            if (new_field and (len(fields) >= 3_000 or self.field_count >= 100_000)) or len(self.reservations) >= 12_000:
+                raise HTTPException(status_code=429, detail="Too many pending edits")
+            fields[field_key] = payload.clientSeq
+            if new_field:
+                self.field_count += 1
+            self.counter += 1
+            if self.counter >= 1_000_000_000:
+                raise HTTPException(status_code=503, detail="Edit service needs to restart")
+            order = self.epoch * 1_000_000_000 + self.counter
+            reservation = Reservation(payload, target, version, order, monotonic() + PREVIEW_TTL)
+            self.reservations[key] = reservation
+            return reservation, True
+
+    def get(self, user: CurrentUser, payload: EditId) -> Reservation:
+        with self.mutex:
+            edit = self.reservations.get((user.session_id, payload.clientId, payload.clientSeq))
+        if not edit or edit.expires <= monotonic():
+            raise conflict("Edit has expired")
+        return edit
+
+
+edits = Reservations()
+
+
+@dataclass(frozen=True)
+class DeliveryPolicy:
+    role: str
+    stores: set[int]
+    expires_at: float
+
+
+def session_policies(digests: list[bytes]) -> tuple[float, dict[bytes, DeliveryPolicy]]:
+    with delivery_transaction():
+        lock_access()
+        observed_at = monotonic()
+        rows = execute(
+            "SELECT s.digest,r.code,ARRAY(SELECT a.store_id FROM user_store_assignments a "
+            "WHERE a.user_id=u.id AND a.can_view) AS stores, "
+            "extract(epoch FROM (least(s.started_at+interval '30 days',s.last_activity+interval '24 hours') "
+            "- statement_timestamp())) AS seconds_remaining "
+            "FROM app_sessions s JOIN app_users u ON u.id=s.user_id "
+            "JOIN local_identities i ON i.id=u.id JOIN app_roles r ON r.id=u.role_id "
+            "WHERE s.digest=ANY(%s) AND s.started_at>statement_timestamp()-interval '30 days' "
+            "AND s.last_activity>statement_timestamp()-interval '24 hours' AND u.is_active AND NOT i.must_change_password "
+            "AND r.code IN ('admin','leader','sub_leader','viewer')",
+            (digests,),
         )
-
-    def invalidate_authorization(self, user_id: str | None = None) -> None:
-        if user_id is None:
-            self._authorization_cache.clear()
-            return
-        for key in [key for key in self._authorization_cache if key[0] == user_id]:
-            self._authorization_cache.pop(key, None)
-
-
-manager = LiveCollaborationManager()
-
-
-def clear_live_fields(board_key: str) -> None:
-    board = _board(board_key)
-    supabase.table("board_live_fields").delete().eq("board_id", board["id"]).execute()
-    manager.invalidate_authorization()
-    manager.notify_reset(board_key)
-
-
-def _delete_target_live_fields(board_id: int, targets: set[tuple[str, int]]) -> None:
-    for target_resource in {item[0] for item in targets}:
-        ids = [item[1] for item in targets if item[0] == target_resource]
-        (
-            supabase.table("board_live_fields").delete()
-            .eq("board_id", board_id).eq("resource", target_resource).in_("record_id", ids).execute()
-        )
-
-
-def _delete_target_live_field_values(
-    board_id: int,
-    targets: set[tuple[str, int, str]],
-) -> None:
-    for target_resource, target_field in {(item[0], item[2]) for item in targets}:
-        ids = [
-            item[1] for item in targets
-            if item[0] == target_resource and item[2] == target_field
-        ]
-        (
-            supabase.table("board_live_fields").delete()
-            .eq("board_id", board_id).eq("resource", target_resource)
-            .eq("field", target_field).in_("record_id", ids).execute()
-        )
-
-
-def clear_action_live_fields(board_key: str, values: dict[str, Any]) -> None:
-    board = _board(board_key)
-    board_id = int(board["id"])
-    targets: set[tuple[str, int, str]] = set()
-    message_targets: list[dict[str, Any]] = []
-    if board_key == "drink-refill":
-        response = (
-            supabase.table("dtable_rows").select("id")
-            .eq("board_id", board_id).eq("store_id", values["store_id"])
-            .eq("scope", values["scope"]).is_("deleted_at", "null").execute()
-        )
-        for item in getattr(response, "data", None) or []:
-            targets.add(("d-rows", int(item["id"]), "requested_quantity"))
-            targets.add(("d-rows", int(item["id"]), "note"))
-    elif board_key == "meal-drink":
-        rows = (
-            supabase.table("mdtable_rows").select("id")
-            .eq("board_id", board_id).eq("floor_group", values["floor_group"])
-            .is_("deleted_at", "null").execute()
-        )
-        row_ids = [int(item["id"]) for item in (getattr(rows, "data", None) or [])]
-        if row_ids:
-            cells = (
-                supabase.table("mdtable_cells").select("id,row_id,column_id")
-                .eq("board_id", board_id).in_("row_id", row_ids).execute()
-            )
-            cell_rows = getattr(cells, "data", None) or []
-            targets.update(("md-cells", int(item["id"]), "value") for item in cell_rows)
-            message_targets.extend({
-                "resource": "md-cells",
-                "recordId": int(item["id"]),
-                "field": "value",
-                "relations": {"row_id": int(item["row_id"]), "column_id": int(item["column_id"])},
-            } for item in cell_rows)
-    elif board_key == "meal-food":
-        rows = (
-            supabase.table("mftable_rows").select("id")
-            .eq("board_id", board_id).is_("deleted_at", "null").execute()
-        )
-        row_ids = [int(item["id"]) for item in (getattr(rows, "data", None) or [])]
-        targets.update(("mf-rows", row_id, "note") for row_id in row_ids)
-        if row_ids:
-            containers = (
-                supabase.table("mftable_containers").select("id")
-                .eq("board_id", board_id).in_("row_id", row_ids).is_("deleted_at", "null").execute()
-            )
-            targets.update(
-                ("mf-containers", int(item["id"]), "quantity")
-                for item in (getattr(containers, "data", None) or [])
-            )
-    elif board_key == "inventory":
-        rows = (
-            supabase.table("mtable_rows").select("id")
-            .eq("board_id", board_id).is_("deleted_at", "null").execute()
-        )
-        for item in getattr(rows, "data", None) or []:
-            targets.add(("m-rows", int(item["id"]), "actual_quantity"))
-            targets.add(("m-rows", int(item["id"]), "note"))
-
-    _delete_target_live_field_values(board_id, targets)
-    manager.invalidate_authorization()
-    if not message_targets:
-        message_targets = [
-            {"resource": target_resource, "recordId": target_id, "field": target_field}
-            for target_resource, target_id, target_field in sorted(targets)
-        ]
-    manager.notify_fields_reset(board_key, targets, message_targets)
-
-
-def delete_live_fields(board_key: str, resource: str, record_id: int) -> None:
-    board = _board(board_key)
-    targets: set[tuple[str, int]] = {(resource, record_id)}
-
-    if resource in {"md-rows", "md-columns"}:
-        foreign_key = "row_id" if resource == "md-rows" else "column_id"
-        response = (
-            supabase.table("mdtable_cells").select("id")
-            .eq("board_id", board["id"]).eq(foreign_key, record_id).execute()
-        )
-        targets.update(("md-cells", int(item["id"])) for item in (getattr(response, "data", None) or []))
-    elif resource in {"mf-sections", "mf-rows"}:
-        if resource == "mf-sections":
-            response = (
-                supabase.table("mftable_rows").select("id")
-                .eq("board_id", board["id"]).eq("section_id", record_id).execute()
-            )
-            row_ids = [int(item["id"]) for item in (getattr(response, "data", None) or [])]
-            targets.update(("mf-rows", row_id) for row_id in row_ids)
-        else:
-            row_ids = [record_id]
-        if row_ids:
-            response = (
-                supabase.table("mftable_containers").select("id")
-                .eq("board_id", board["id"]).in_("row_id", row_ids).execute()
-            )
-            targets.update(
-                ("mf-containers", int(item["id"]))
-                for item in (getattr(response, "data", None) or [])
-            )
-
-    _delete_target_live_fields(int(board["id"]), targets)
-    manager.invalidate_authorization()
-    manager.notify_resources_deleted(board_key, targets, resource, record_id)
-
-
-@router.post("/boards/{board_key}/collaboration-ticket")
-def collaboration_ticket(board_key: str, current_user: AuthenticatedUser) -> dict[str, Any]:
-    _board(board_key)
-    return {
-        "ticket": _issue_ticket(current_user.auth_user_id, board_key),
-        "expires_in": TICKET_TTL_SECONDS,
+    return observed_at, {
+        row["digest"]: DeliveryPolicy(row["code"], set(row["stores"]), observed_at + float(row["seconds_remaining"]))
+        for row in rows
     }
 
 
-@router.post("/boards/{board_key}/live/preview", status_code=204)
-def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: BusinessEditorUser) -> None:
-    table, _ = _resource(payload.resource, board_key)
-    if payload.field not in LIVE_FIELDS.get(payload.resource, ()):
-        raise bad_request("This field does not support live editing")
-    if payload.revision > time.time_ns() // 1_000 + MAX_PREVIEW_CLOCK_SKEW:
-        raise bad_request("Invalid live revision")
-    board = _board(board_key)
-    value = _canonical_value(payload.field, payload.value)
-    topic = f"board:{board_key}:preview"
-    relations = None
-    if payload.resource == "md-cells" and payload.recordId == 0:
-        if payload.relations is None:
-            raise bad_request("Meal drink cell coordinates are required")
-        relations = payload.relations.model_dump()
-        cell_row = _meal_drink_cell_row(board["id"], relations)
-        _require_write(current_user, payload.resource, {**relations, payload.field: value}, cell_row=cell_row)
-    else:
-        if not payload.recordId:
-            raise bad_request("A row identifier is required")
-        existing = _row(table, payload.recordId)
-        if existing["board_id"] != board["id"] or existing.get("deleted_at"):
-            raise not_found("Row not found")
-        if payload.resource == "md-cells":
-            relations = {key: existing[key] for key in ("row_id", "column_id")}
-            cell_row = _meal_drink_cell_row(board["id"], relations)
-            _require_write(current_user, payload.resource, {payload.field: value}, existing, cell_row=cell_row)
-        else:
-            _require_write(current_user, payload.resource, {payload.field: value}, existing)
-        if payload.resource == "d-rows":
-            topic = f"board:{board_key}:store:{existing['store_id']}:preview"
-    message = payload.model_dump(exclude={"relations"})
-    if relations is not None:
-        message["relations"] = relations
-    try:
-        broadcast_live_field(topic, {**message, "type": "field_changed"})
-    except httpx.HTTPError as exc:
-        reason = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-        logger.warning("Supabase Realtime preview failed for %s: %s", board_key, reason)
-        raise HTTPException(status_code=502, detail="Live preview could not be sent") from exc
+def can_deliver(policy: DeliveryPolicy | None, store: int | None, *, report: bool, scoped: bool) -> bool:
+    if policy is None or monotonic() >= policy.expires_at:
+        return False
+    return not scoped or policy.role == "admin" or (not report and policy.role == "leader") or store in policy.stores
 
 
-@router.websocket("/ws/boards/{board_key}")
-async def collaboration_websocket(websocket: WebSocket, board_key: str) -> None:
-    await websocket.accept()
-    connection: Connection | None = None
-    receive_task: asyncio.Task[dict[str, Any]] | None = None
-    try:
-        first = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
-        if first.get("type") != "authenticate" or not isinstance(first.get("ticket"), str):
-            await websocket.close(code=4401)
+@dataclass(frozen=True)
+class DeliveryAuthorization:
+    digests: set[bytes]
+    policies: dict[bytes, DeliveryPolicy]
+    checked_at: float
+    revision: int
+
+    def is_current(self) -> bool:
+        return self.revision == access_revision() and monotonic() - self.checked_at <= DELIVERY_AUTH_TTL
+
+
+@dataclass(eq=False)
+class Client:
+    digest: bytes
+    ip: str
+    queue: asyncio.Queue = dataclass_field(default_factory=lambda: asyncio.Queue(maxsize=32))
+    congested: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
+    pending_hints: set[tuple[int | None, bool]] = dataclass_field(default_factory=set)
+
+    def enqueue(self, message: dict, wire: str, store: int | None, scoped: bool, valid_until: float, revision: int) -> None:
+        hint = (store, scoped) if message["type"] == "changed" else None
+        if hint is not None and hint in self.pending_hints:
             return
-        user_id = _verify_ticket(first["ticket"], board_key)
-        user = await asyncio.to_thread(_current_user, user_id)
-        connection = Connection(websocket=websocket, user=user)
-        if board_key == "drink-refill":
-            connection.view_store_ids = await asyncio.to_thread(_allowed_store_ids, user, edit=False)
-        await manager.connect(board_key, connection)
+        self.queue.put_nowait((message, store, scoped, valid_until, revision, wire))
+        if hint is not None:
+            self.pending_hints.add(hint)
 
-        receive_task = asyncio.create_task(websocket.receive_json())
-        loop = asyncio.get_running_loop()
-        next_auth_check = loop.time() + AUTH_RECHECK_SECONDS
+
+class Hub:
+    def __init__(self):
+        self.clients: dict[str, set[Client]] = {}
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.events: asyncio.Queue | None = None
+
+    def start(self):
+        self.loop = asyncio.get_running_loop()
+        self.events = asyncio.Queue(maxsize=256)
+        self.pending_hints = set()
+        self.pending_handshakes: Counter[str] = Counter()
+        self.handshake_slots = asyncio.Semaphore(MAX_CONCURRENT_SOCKET_AUTH)
+        self.delivery_refresh = asyncio.Lock()
+        self.authorization: DeliveryAuthorization | None = None
+
+    async def authorization_for(self, recipients: set[bytes], *, fresh: bool = False) -> DeliveryAuthorization | None:
+        # Check new data-bearing and scoped batches against the DB, independent of NOTIFY latency.
+        # Already-authorized queue entries can share one fresh lookup during backlog recovery.
+        async with self.delivery_refresh:
+            cached = self.authorization
+            if not fresh and cached is not None and recipients <= cached.digests and cached.is_current():
+                return cached
+            digests = recipients | {client.digest for group in self.clients.values() for client in group}
+            for _ in range(2):
+                revision = access_revision()
+                query = asyncio.create_task(asyncio.to_thread(session_policies, list(digests)))
+                try:
+                    checked_at, policies = await asyncio.shield(query)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        await asyncio.shield(query)
+                    raise
+                result = DeliveryAuthorization(digests, policies, checked_at, revision)
+                if result.is_current():
+                    self.authorization = result
+                    return result
+            return None
+
+    def begin_handshake(self, ip: str) -> None:
+        clients = [item for group in self.clients.values() for item in group]
+        if (len(clients) + self.pending_handshakes.total() >= MAX_SOCKET_CLIENTS
+                or sum(item.ip == ip for item in clients) + self.pending_handshakes[ip] >= MAX_SOCKET_CLIENTS_PER_IP):
+            raise HTTPException(status_code=429)
+        self.pending_handshakes[ip] += 1
+
+    def end_handshake(self, ip: str) -> None:
+        self.pending_handshakes[ip] -= 1
+        if not self.pending_handshakes[ip]:
+            del self.pending_handshakes[ip]
+
+    async def authenticate_handshake(self, token: str) -> CurrentUser:
+        slots = self.handshake_slots
+        await slots.acquire()
+        work = asyncio.create_task(asyncio.to_thread(websocket_user, token))
+
+        def release_slot(task):
+            slots.release()
+            if not task.cancelled():
+                task.exception()
+
+        work.add_done_callback(release_slot)
+        return await asyncio.shield(work)
+
+    def add(self, topic: str, client: Client) -> None:
+        clients = [item for group in self.clients.values() for item in group]
+        if (len(clients) >= MAX_SOCKET_CLIENTS or sum(item.digest == client.digest for item in clients) >= 8
+                or sum(item.ip == client.ip for item in clients) >= MAX_SOCKET_CLIENTS_PER_IP):
+            raise HTTPException(status_code=429)
+        self.clients.setdefault(topic, set()).add(client)
+
+    def submit(self, topic: str | None, message: dict, store: int | None = None, *, scoped: bool = False):
+        def enqueue():
+            hint = (topic, store, scoped) if message["type"] == "changed" else None
+            if hint and hint in self.pending_hints:
+                return
+            try:
+                self.events.put_nowait((topic, message, store, scoped, hint))
+                if hint:
+                    self.pending_hints.add(hint)
+            except asyncio.QueueFull:
+                for group in self.clients.values():
+                    for client in group:
+                        client.congested.set()
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(enqueue)
+
+    async def dispatch(self):
         while True:
-            done, _ = await asyncio.wait({receive_task}, timeout=max(0, next_auth_check - loop.time()))
-            if loop.time() >= next_auth_check:
-                connection.user = await asyncio.to_thread(_current_user, user_id)
-                if board_key == "drink-refill":
-                    connection.view_store_ids = await asyncio.to_thread(_allowed_store_ids, connection.user, edit=False)
-                manager.invalidate_authorization(user_id)
-                next_auth_check = loop.time() + AUTH_RECHECK_SECONDS
-            if not done:
-                continue
-            message = receive_task.result()
-            receive_task = asyncio.create_task(websocket.receive_json())
-            if message.get("type") != "field_edit":
+            events = [await self.events.get()]
+            # Authenticate the recipients of one burst together. The small wait
+            # absorbs simultaneous inputs without a database request per event.
+            if self.events.empty():
+                await asyncio.sleep(0.012)
+            while len(events) < 32:
+                try:
+                    events.append(self.events.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            deliveries = []
+            clients = set()
+            for topic, message, store, scoped, hint in events:
+                if hint:
+                    self.pending_hints.discard(hint)
+                groups = list(self.clients) if topic is None else [topic]
+                for group in groups:
+                    recipients = self.clients.get(group, set()).copy()
+                    if recipients:
+                        clients.update(recipients)
+                        deliveries.append((group, recipients, message, store, scoped))
+            if not clients:
                 continue
             try:
-                await manager.edit(board_key, connection, message)
-            except HTTPException as exc:
-                try:
-                    current = await manager.correction(board_key, connection, message)
-                except Exception:
-                    logger.exception("Failed to prepare live-field correction board=%s", board_key)
-                    current = None
-                await websocket.send_json({
-                    "type": "field_error",
-                    "resource": message.get("resource"),
-                    "recordId": message.get("recordId"),
-                    "field": message.get("field"),
-                    "relations": message.get("relations"),
-                    "clientId": message.get("clientId"),
-                    "clientSeq": message.get("clientSeq"),
-                    "current": current,
-                    "detail": exc.detail,
-                })
-    except (WebSocketDisconnect, asyncio.TimeoutError):
-        pass
-    except HTTPException:
-        await websocket.close(code=4403)
-    except Exception:
-        logger.exception("Unexpected collaboration WebSocket failure board=%s", board_key)
+                fresh = any(scoped or message["type"] == "field_changed" for _, _, message, _, scoped in deliveries)
+                authorization = await self.authorization_for({client.digest for client in clients}, fresh=fresh)
+            except (psycopg.Error, RuntimeError, PoolTimeout, TooManyRequests):
+                logger.warning("Realtime authorization unavailable")
+                for client in clients:
+                    client.congested.set()
+                continue
+            if authorization is None:
+                # Reconnecting triggers a normal refetch when an unstable check prevented delivery.
+                for client in clients:
+                    client.congested.set()
+                continue
+            for group, recipients, message, store, scoped in deliveries:
+                wire = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+                for client in recipients:
+                    policy = authorization.policies.get(client.digest)
+                    if policy is None or not can_deliver(policy, store, report=group in REPORT_TABLES, scoped=scoped):
+                        continue
+                    try:
+                        valid_until = min(authorization.checked_at + DELIVERY_AUTH_TTL, policy.expires_at)
+                        client.enqueue(message, wire, store, scoped, valid_until, authorization.revision)
+                    except asyncio.QueueFull:
+                        client.congested.set()
+
+    def listen(self, stop: Event):
+        backoff = 0.25
+        while not stop.is_set():
+            try:
+                with psycopg.connect(os.getenv("DATABASE_URL", ""), autocommit=True, connect_timeout=3,
+                                     **connection_options()) as listener:
+                    listener.execute("LISTEN okiari_changes")
+                    listener.execute("LISTEN okiari_auth_changes")
+                    mark_access_change()
+                    self.submit(None, {"type": "changed"})
+                    backoff = 0.25
+                    while not stop.is_set():
+                        for notice in listener.notifies(timeout=0.5, stop_after=64):
+                            if notice.channel == "okiari_auth_changes":
+                                mark_access_change()
+                                continue
+                            event = json.loads(notice.payload)
+                            table = event.get("table")
+                            if table in REPORT_TABLES and type(event.get("store_id")) is int:
+                                self.submit(table, {"type": "changed"}, event["store_id"], scoped=True)
+                            elif event.get("board") in BOARD_TABLES:
+                                self.submit(event["board"], {"type": "changed"})
+            except (psycopg.Error, ValueError, TypeError):
+                mark_access_change()
+                logger.warning("PostgreSQL notification connection lost")
+                stop.wait(backoff)
+                backoff = min(backoff * 2, 5)
+
+
+hub = Hub()
+
+
+@router.post("/boards/{board_key}/live/preview")
+def preview_live_field(board_key: str, payload: LiveFieldPreview, current_user: BusinessEditorUser) -> dict:
+    edits.limit(current_user.session_id)
+    board_id = None
+    if payload.baseRevision is not None:
+        board = _board(board_key)
+        if payload.baseRevision != board["revision"]:
+            raise conflict("The board changed while disconnected. Start a new edit.")
+        board_id = board["id"]
+    target = resolve(board_key, current_user, payload, _canonical_value(payload.field, payload.value), board_id=board_id)
+    reservation, fresh = edits.accept(current_user, payload, target, generation(target))
+    if fresh:
+        event = payload.model_dump(mode="json", exclude={"epoch", "relations", "baseRevision"})
+        if payload.resource == "md-cells":
+            event["relations"] = target.search
+        event.update(type="field_changed", revision=reservation.order, ttl=DISPLAY_TTL_MS)
+        hub.submit(board_key, event, target.store_id, scoped=payload.resource != "md-columns")
+    return {"revision": reservation.order}
+
+
+@router.post("/boards/{board_key}/live/commit")
+def commit_live_field(board_key: str, payload: EditId, current_user: BusinessEditorUser) -> dict:
+    board = _board(board_key)
+    board_id = board["id"]
+    identity = (current_user.session_id, payload.clientId, payload.clientSeq)
+    receipt = execute(
+        "SELECT result FROM board_edit_receipts WHERE session_id=%s AND client_id=%s AND client_seq=%s AND board_id=%s",
+        (*identity, board_id),
+    )
+    if receipt:
+        return receipt[0]["result"]
+
+    edit = edits.get(current_user, payload)
+    if edit.target.board_id != board_id:
+        raise conflict("Edit does not match this board")
+    change = edit.payload
+    if change.baseRevision is not None and change.baseRevision != board["revision"]:
+        raise conflict("The board changed while disconnected. Start a new edit.")
+    value = _canonical_value(change.field, change.value)
+    target = resolve(board_key, current_user, change, value, board_id=board_id)
+    if target.field_key != edit.target.field_key or generation(target) != edit.generation:
+        raise conflict("The board changed. Start a new edit.")
+    rows = execute(
+        "INSERT INTO board_field_versions (board_id,field_key,edit_order) VALUES (%s,%s,%s) "
+        "ON CONFLICT (board_id,field_key) DO UPDATE SET edit_order=excluded.edit_order "
+        "WHERE board_field_versions.edit_order < excluded.edit_order RETURNING edit_order",
+        (board_id, target.field_key, edit.order),
+    )
+    result = {"applied": bool(rows), "revision": edit.order}
+    if rows:
+        values = {change.field: value, "updated_by": current_user.auth_user_id, "updated_at": _now()}
+        query = repository.table(target.table)
+        if change.resource == "md-cells":
+            query.upsert({**target.search, "board_id": board_id, **values}, on_conflict="row_id,column_id")
+        else:
+            query.update(values).eq("board_id", board_id).eq("id", target.record_id)
+        updated = query.execute().data[0]
+        if change.resource == "m-rows" and change.field == "actual_quantity":
+            _inventory_replace(updated, current_user.auth_user_id)
+        result["recordId"] = updated["id"]
+    result["boardRevision"] = _board(board_key)["revision"]
+    execute(
+        "INSERT INTO board_edit_receipts (session_id,client_id,client_seq,board_id,result) VALUES (%s,%s,%s,%s,%s)",
+        (*identity, board_id, Jsonb(result)),
+    )
+    return result
+
+
+def websocket_user(token: str | None) -> CurrentUser:
+    with transaction():
+        lock_access()
+        user = authenticate(token)
+        if user.must_change_password:
+            raise forbidden()
+        return user
+
+
+async def receive_until_closed(websocket: WebSocket):
+    # All client actions use the CSRF-protected HTTP API. This is a read-only socket.
+    await websocket.receive_text()
+
+
+async def send_events(websocket: WebSocket, client: Client, report: bool):
+    while not client.congested.is_set():
         try:
-            await websocket.close(code=1011)
-        except Exception:
-            pass
+            async with asyncio.timeout(10):
+                message, store, scoped, valid_until, checked_revision, wire = await client.queue.get()
+        except asyncio.TimeoutError:
+            message, store, scoped, valid_until, checked_revision, wire = (
+                {"type": "heartbeat"}, None, False, 0, -1, '{"type":"heartbeat"}',
+            )
+        if message["type"] == "changed":
+            client.pending_hints.discard((store, scoped))
+        # Queued deliveries whose batch authorization is no longer fresh are rechecked.
+        if checked_revision != access_revision() or monotonic() >= valid_until:
+            authorization = await hub.authorization_for({client.digest})
+            if authorization is None:
+                client.congested.set()
+                break
+            if not can_deliver(authorization.policies.get(client.digest), store, report=report, scoped=scoped):
+                if scoped:
+                    continue
+                await websocket.close(code=4401)
+                return
+        async with asyncio.timeout(2):
+            await websocket.send_text(wire)
+    await websocket.close(code=1013)
+
+
+@router.websocket("/ws/boards/{topic}")
+@router.websocket("/ws/reports/{topic}")
+async def realtime_websocket(websocket: WebSocket, topic: str):
+    from app.core.origin import origin_allowed
+    report = websocket.url.path.startswith("/ws/reports/")
+    if topic not in (REPORT_TABLES if report else BOARD_TABLES) or not origin_allowed(websocket.headers.get("origin")):
+        await websocket.close(code=4403)
+        return
+    token = websocket.cookies.get(cookie_name())
+    if token is None or not SESSION_PATTERN.fullmatch(token):
+        await websocket.close(code=4401)
+        return
+    ip = websocket.client.host if websocket.client else ""
+    client = None
+    accepted = False
+    tasks = []
+    try:
+        hub.begin_handshake(ip)
+        try:
+            user = await hub.authenticate_handshake(token)
+            client = Client(user.session_id, ip)
+            hub.add(topic, client)
+        finally:
+            hub.end_handshake(ip)
+        await websocket.accept()
+        accepted = True
+        await asyncio.wait_for(websocket.send_json({"type": "ready", "epoch": edits.epoch}), timeout=2)
+        tasks = [asyncio.create_task(receive_until_closed(websocket)),
+                 asyncio.create_task(send_events(websocket, client, report)),
+                 asyncio.create_task(client.congested.wait())]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if tasks[2] in done and tasks[1] not in done:
+            tasks[1].cancel()
+            await asyncio.gather(tasks[1], return_exceptions=True)
+            await websocket.close(code=1013)
+        elif tasks[0] in done and not tasks[0].exception():
+            await websocket.close(code=1008)
+        elif tasks[1] in done:
+            tasks[1].result()
+    except HTTPException:
+        if not accepted:
+            await websocket.close(code=4401)
+    except (WebSocketDisconnect, asyncio.TimeoutError, psycopg.Error, RuntimeError, PoolTimeout, TooManyRequests):
+        if accepted:
+            try:
+                await websocket.close(code=1011)
+            except RuntimeError:
+                pass
     finally:
-        if receive_task:
-            receive_task.cancel()
-        if connection:
-            manager.disconnect(board_key, connection)
+        if client is not None and topic in hub.clients:
+            hub.clients[topic].discard(client)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with suppress(asyncio.CancelledError):
+                await asyncio.gather(*tasks, return_exceptions=True)

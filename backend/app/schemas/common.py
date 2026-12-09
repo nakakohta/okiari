@@ -14,11 +14,14 @@ class RoleRead(BaseModel):
     created_at: datetime | None = None
 
 
-class UserRead(BaseModel):
+class UserSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     display_name: str | None = None
+
+
+class UserRead(UserSummary):
     email: str
     role_id: int
     is_active: bool
@@ -31,3 +34,4 @@ class MeResponse(BaseModel):
     user: UserRead
     role: RoleRead
     store_assignments: list[dict] = Field(default_factory=list)
+    must_change_password: bool = False

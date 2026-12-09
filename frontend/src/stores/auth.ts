@@ -2,7 +2,6 @@ import { isAxiosError } from 'axios'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '@/lib/api'
-import { supabase } from '@/lib/supabase'
 import type { AppUser, MeResponse, Role, StoreAssignment } from '@/lib/types'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -12,6 +11,7 @@ export const useAuthStore = defineStore('auth', () => {
   const roleDetail = ref<Role | null>(null)
   const user = ref<AppUser | null>(null)
   const storeAssignments = ref<StoreAssignment[]>([])
+  const mustChangePassword = ref(false)
 
   const isAuthenticated = computed(() => Boolean(user.value))
   const canManage = computed(() => role.value === 'admin')
@@ -23,6 +23,7 @@ export const useAuthStore = defineStore('auth', () => {
     roleDetail.value = null
     user.value = null
     storeAssignments.value = []
+    mustChangePassword.value = false
   }
 
   async function fetchMe() {
@@ -35,6 +36,7 @@ export const useAuthStore = defineStore('auth', () => {
     roleDetail.value = data.role
     role.value = data.role.code
     storeAssignments.value = data.store_assignments
+    mustChangePassword.value = data.must_change_password
     return data
   }
 
@@ -55,11 +57,6 @@ export const useAuthStore = defineStore('auth', () => {
   async function initialize() {
     if (initialized.value) return
     initialized.value = true
-    const { data } = await supabase.auth.getSession()
-    if (!data.session) {
-      reset()
-      return
-    }
     try {
       await fetchMe()
     } catch {
@@ -70,14 +67,17 @@ export const useAuthStore = defineStore('auth', () => {
   async function login(email: string, password: string) {
     loading.value = true
     try {
-      const { error } = await supabase.auth.signInWithPassword({ email, password })
-      if (error) {
-        return { success: false, error: 'メールアドレスまたはパスワードが正しくありません' }
-      }
+      await api.post('/auth/login', { email, password })
       await fetchMe()
       return { success: true }
-    } catch {
+    } catch (error) {
       reset()
+      if (isAxiosError(error) && error.response?.status === 401) {
+        return { success: false, error: 'メールアドレスまたはパスワードが正しくありません' }
+      }
+      if (isAxiosError(error) && error.response?.status === 429) {
+        return { success: false, error: 'ログイン試行が多すぎます。時間をおいて再試行してください。' }
+      }
       return { success: false, error: 'ログイン情報を取得できませんでした' }
     } finally {
       loading.value = false
@@ -85,8 +85,13 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function logout() {
-    await supabase.auth.signOut()
+    await api.post('/auth/logout')
     reset()
+  }
+
+  async function changePassword(currentPassword: string, newPassword: string) {
+    await api.post('/auth/password', { current_password: currentPassword, new_password: newPassword })
+    await fetchMe()
   }
 
   return {
@@ -96,6 +101,7 @@ export const useAuthStore = defineStore('auth', () => {
     roleDetail,
     user,
     storeAssignments,
+    mustChangePassword,
     isAuthenticated,
     canManage,
     canManageLocks,
@@ -106,5 +112,6 @@ export const useAuthStore = defineStore('auth', () => {
     fetchMe,
     login,
     logout,
+    changePassword,
   }
 })

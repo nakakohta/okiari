@@ -37,7 +37,6 @@ class ProductRead(BaseModel):
 class ReportUserRead(BaseModel):
     id: UUID
     display_name: str
-    email: str
 
 
 class MealReportCreate(BaseModel):

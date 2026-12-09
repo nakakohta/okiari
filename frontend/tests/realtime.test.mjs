@@ -28,6 +28,12 @@ const { insertCreatedBoardRecord, mergeBoardChange, reconcileBoardSnapshot } = l
 const { readInputValue } = load('src/lib/liveInput.ts')
 const ids = records => Array.from(records, record => record.id)
 
+test('business dates use the JST midnight boundary', () => {
+  const { businessDate } = load('src/lib/businessDate.ts')
+  assert.equal(businessDate(new Date('2026-12-07T14:59:59Z')), '2026-12-07')
+  assert.equal(businessDate(new Date('2026-12-07T15:00:00Z')), '2026-12-08')
+})
+
 test('concurrent equal-rank inserts and full reloads have the same order', () => {
   const left = { board: { key: 'drink-refill', revision: 0 }, dtable_rows: [{ id: 1, sort_order: 0 }] }
   const right = structuredClone(left)
@@ -125,7 +131,7 @@ test('rapid inventory selections send one save at a time and keep the latest sel
   assert.deepEqual(writes, [1, 3])
 })
 
-async function clients(service, viewStores = []) {
+async function clients(service) {
   const channels = []
   const timers = new Map()
   let timerId = 0, clientId = 0
@@ -135,28 +141,26 @@ async function clients(service, viewStores = []) {
     setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId },
     clearTimeout: id => timers.delete(id),
   }
-  const supabase = {
-    auth: { getSession: async () => ({ data: { session: null } }) },
-    realtime: { setAuth: async () => {} },
-    channel: topic => {
-      const channel = {
-        topic,
-        on(_type, _filter, handler) { this.handler = handler; return this },
-        subscribe(handler) { this.status = handler; handler('SUBSCRIBED'); return this },
-      }
-      channels.push(channel)
-      return channel
-    },
-    removeChannel: async () => {},
-  }
+  const reservations = new Map()
+  let revision = 0
   const boardService = {
     ...service,
-    async preview(_board, payload) {
-      if (service.preview) await service.preview(_board, payload)
-      channels.forEach(peer => peer.handler({ payload: { ...payload, type: 'field_changed' } }))
+    async preview(board, payload) {
+      if (service.preview) await service.preview(board, payload)
+      const order = ++revision
+      reservations.set(`${payload.clientId}:${payload.clientSeq}`, payload)
+      channels.forEach(peer => peer.handler({ ...payload, revision: order, type: 'field_changed' }))
+      return { revision: order }
+    },
+    async commit(board, id, sequence) {
+      const payload = reservations.get(`${id}:${sequence}`)
+      const value = payload.value === '' && ['max_quantity', 'quantity'].includes(payload.field) ? 0 : payload.value
+      if (payload.recordId > 0) await service.update?.(board, payload.resource, payload.recordId, { [payload.field]: value })
+      else await service.create?.(board, payload.resource, { ...payload.relations, [payload.field]: value })
+      return { applied: true, boardRevision: service.boardRevision ?? 20 }
     },
   }
-  async function create(index) {
+  async function create() {
     const mounted = []
     const vue = {
       provide() {}, inject() {}, shallowRef: value => ({ value }), nextTick: async () => {},
@@ -164,28 +168,36 @@ async function clients(service, viewStores = []) {
       watch(source, receive) { receive(source()); return () => {} },
     }
     const { provideLiveBoard } = load('src/composables/useLiveBoard.ts', {
-      vue, axios: { isAxiosError: () => false }, '@/lib/services': { boardService }, '@/lib/supabase': { supabase },
+      vue, axios: { isAxiosError: () => false }, '@/lib/services': { boardService },
+      './useBoardChannels': { useBoardChannels(_board, _event, receive, connection) {
+        mounted.push(() => { channels.push({ handler: receive, connection }); connection('connected', 1) })
+      } },
     }, globals)
-    const context = provideLiveBoard('drink-refill', () => {}, viewStores[index])
+    const context = provideLiveBoard('drink-refill', () => {}, () => service.currentBoardRevision?.() ?? 18)
     await Promise.all(mounted.map(fn => fn()))
     return context
   }
   const tick = async (through = Infinity) => {
-    for (let i = 0; i < 8; i++) await Promise.resolve()
+    for (let i = 0; i < 16; i++) await Promise.resolve()
     for (const [id, task] of [...timers]) {
       if (task.delay > through || !timers.delete(id)) continue
       task.callback()
     }
-    for (let i = 0; i < 8; i++) await Promise.resolve()
+    for (let i = 0; i < 16; i++) await Promise.resolve()
   }
-  return { left: await create(0), right: await create(1), tick, channels }
+  return { left: await create(), right: await create(), tick, channels }
 }
-test('drink previews subscribe only to stores the viewer can see', async () => {
-  const { left, right, channels } = await clients({}, [() => [1], () => [2]])
-  assert.deepEqual(channels.map(channel => channel.topic), ['board:drink-refill:store:1:preview', 'board:drink-refill:store:2:preview'])
-  channels[0].handler({ payload: { type: 'field_changed', resource: 'd-rows', recordId: 1, field: 'note', value: 'store one', revision: 1 } })
-  assert.equal(left.getValue('d-rows', 1, 'note'), 'store one')
-  assert.equal(right.getValue('d-rows', 1, 'note'), undefined)
+test('server preview sequence discards late updates and an unconfirmed preview expires', async () => {
+  const { left, channels, tick } = await clients({})
+  const visibleUpdates = []
+  left.subscribe((change, restoreCommitted) => visibleUpdates.push(restoreCommitted ? 'saved' : change.value))
+  const event = { type: 'field_changed', resource: 'd-rows', recordId: 1, field: 'note', ttl: 500 }
+  channels[0].handler({ ...event, value: 'newer', revision: 2 })
+  channels[0].handler({ ...event, value: 'older', revision: 1 })
+  assert.equal(left.getValue('d-rows', 1, 'note'), 'newer')
+  await tick(550)
+  assert.equal(left.getValue('d-rows', 1, 'note'), undefined)
+  assert.deepEqual(visibleUpdates, ['newer', 'saved'])
 })
 test('IME previews reflect before Enter; only committed text is saved', async () => {
   const writes = []
@@ -201,6 +213,50 @@ test('IME previews reflect before Enter; only committed text is saved', async ()
   assert.equal(right.getValue('d-rows', 12, 'item_name'), 'お茶')
   await tick(); assert.equal(writes.length, 1)
   assert.equal(writes[0][3].item_name, 'お茶')
+})
+
+test('an edit made while reconnecting waits for a new epoch and keeps its original base revision', async () => {
+  const previews = []
+  const writes = []
+  const { left, channels, tick } = await clients({
+    preview: async (_board, payload) => previews.push(payload),
+    update: async (...args) => writes.push(args),
+  })
+  channels[0].connection('error')
+  left.edit('d-rows', 12, 'note', 'offline draft')
+  await tick(300)
+  assert.equal(left.getValue('d-rows', 12, 'note'), 'offline draft')
+  assert.equal(previews.length, 0)
+  assert.equal(writes.length, 0)
+  channels[0].connection('connected', 2)
+  await tick()
+  assert.equal(previews.length, 1)
+  assert.equal(previews[0].epoch, 2)
+  assert.equal(previews[0].baseRevision, 18)
+  assert.equal(writes.length, 1)
+})
+
+test('IME composition that spans a disconnect keeps the original board revision when committed', async () => {
+  for (const beganOffline of [false, true]) {
+    let boardRevision = 18
+    const previews = []
+    const { left, channels, tick } = await clients({
+      currentBoardRevision: () => boardRevision,
+      preview: async (_board, payload) => previews.push(payload),
+    })
+    if (beganOffline) channels[0].connection('error')
+    left.beginComposition('d-rows', 12, 'note')
+    if (!beganOffline) channels[0].connection('error')
+    left.preview('d-rows', 12, 'note', 'へんかん')
+    boardRevision = 19
+    channels[0].connection('connected', 2)
+    await tick(100)
+    left.edit('d-rows', 12, 'note', '変換')
+    await tick()
+    assert.equal(previews.at(-1).value, '変換')
+    assert.equal(previews.at(-1).baseRevision, 18)
+    assert.equal(previews.at(-1).epoch, 2)
+  }
 })
 test('rapid typing is coalesced and the final backspace reaches the other user', async () => {
   const { left, right, tick } = await clients({ update: async () => {} })
@@ -249,6 +305,7 @@ test('deleted records discard queued edits and blur flushes final input', async 
   left.edit('d-rows', 1, 'item_name', 'discard'); left.cancel('d-rows', 1); await tick()
   assert.equal(writes.length, 0)
   left.edit('d-rows', 2, 'item_name', 'saved'); left.flush('d-rows', 2, 'item_name')
+  await tick(0)
   assert.equal(writes.length, 1)
 })
 test('DB acknowledgement retires the preview; older DB updates cannot erase newer input', async () => {
@@ -265,7 +322,7 @@ test('a newer canonical event received during a save is shown when that save fin
   const { left, tick } = await clients({ update: async () => new Promise(resolve => { finish = resolve }) })
   left.edit('d-rows', 2, 'item_name', 'my value')
   await tick(300)
-  left.reconcile({ table: 'dtable_rows', operation: 'UPDATE',
+  left.reconcile({ table: 'dtable_rows', operation: 'UPDATE', revision: 21,
     record: { id: 2, item_name: 'last saved', updated_at: new Date(Date.now() + 100).toISOString() },
     oldRecord: { id: 2, item_name: 'my value' },
   })

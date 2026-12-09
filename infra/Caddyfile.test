@@ -1,0 +1,11 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+https://localhost:{$OKIARI_TEST_TLS_PORT:18443} {
+	tls internal
+	reverse_proxy frontend:8080 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}

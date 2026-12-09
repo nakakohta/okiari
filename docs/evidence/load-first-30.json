@@ -1,0 +1,37 @@
+{
+  "run": "isolated TLS benchmark before final image hardening",
+  "clients": 30,
+  "seconds": 1800,
+  "interval_seconds": 1.1,
+  "counts": {
+    "attempted": 39522,
+    "applied": 39113,
+    "conflict": 409,
+    "field_comparisons": 26,
+    "unexpected_final_values": 0
+  },
+  "initial_api": {
+    "n": 30,
+    "p50_ms": 381.47,
+    "p95_ms": 413.88,
+    "p99_ms": 415.79
+  },
+  "preview_peer": {
+    "n": 39522,
+    "p50_ms": 21.6,
+    "p95_ms": 88.12,
+    "p99_ms": 237.2
+  },
+  "commit": {
+    "n": 39522,
+    "p50_ms": 175.36,
+    "p95_ms": 246.25,
+    "p99_ms": 377.3
+  },
+  "changed_hint": {
+    "n": 39112,
+    "p50_ms": 29.56,
+    "p95_ms": 92.55,
+    "p99_ms": 193.38
+  }
+}

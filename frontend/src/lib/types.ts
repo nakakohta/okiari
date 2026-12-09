@@ -22,6 +22,7 @@ export interface AppUser {
 }
 
 export interface MeResponse {
+  must_change_password: boolean
   user: AppUser
   role: Role
   store_assignments: StoreAssignment[]

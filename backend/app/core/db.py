@@ -3,7 +3,7 @@ from typing import Any
 from fastapi import HTTPException, status
 
 from app.core.errors import not_found
-from app.supabase_client import supabase
+from app.core.repository import repository
 
 
 USER_SELECT = (
@@ -21,13 +21,13 @@ def _data(response: Any) -> Any:
 
 
 def list_users() -> list[dict[str, Any]]:
-    return _data(supabase.table("app_users").select(USER_SELECT).order("created_at", desc=True).execute()) or []
+    return _data(repository.table("app_users").select(USER_SELECT).order("created_at", desc=True).execute()) or []
 
 
 def get_user_profile(user_id: str) -> dict[str, Any] | None:
     data = (
         _data(
-            supabase.table("app_users")
+            repository.table("app_users")
             .select(USER_SELECT)
             .eq("id", user_id)
             .maybe_single()
@@ -46,13 +46,13 @@ def require_user_profile(user_id: str) -> dict[str, Any]:
 
 
 def list_roles() -> list[dict[str, Any]]:
-    return _data(supabase.table("app_roles").select(ROLE_SELECT).order("created_at", desc=True).execute()) or []
+    return _data(repository.table("app_roles").select(ROLE_SELECT).order("created_at", desc=True).execute()) or []
 
 
 def get_role(role_id: str) -> dict[str, Any] | None:
     return (
         _data(
-            supabase.table("app_roles")
+            repository.table("app_roles")
             .select(ROLE_SELECT)
             .eq("id", role_id)
             .maybe_single()
@@ -65,7 +65,7 @@ def get_role(role_id: str) -> dict[str, Any] | None:
 def get_role_by_code(code: str) -> dict[str, Any] | None:
     return (
         _data(
-            supabase.table("app_roles")
+            repository.table("app_roles")
             .select(ROLE_SELECT)
             .eq("code", code)
             .maybe_single()
@@ -89,7 +89,7 @@ def active_admin_count() -> int:
 
     users = (
         _data(
-            supabase.table("app_users")
+            repository.table("app_users")
             .select("id")
             .eq("role_id", admin_role["id"])
             .eq("is_active", True)

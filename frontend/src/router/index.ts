@@ -75,7 +75,9 @@ router.beforeEach(async (to) => {
   const auth = useAuthStore()
   await auth.initialize()
 
-  if (to.name === 'login' && auth.isAuthenticated) {
+  if (auth.mustChangePassword && to.name !== 'login') return '/login'
+
+  if (to.name === 'login' && auth.isAuthenticated && !auth.mustChangePassword) {
     return '/dashboard'
   }
 

@@ -1,72 +1,67 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
-import httpx
+import bcrypt
 from fastapi import HTTPException
-from fastapi.security import HTTPAuthorizationCredentials
-from supabase_auth.errors import AuthInvalidJwtError, AuthRetryableError
 
-from app.core.auth import get_current_user, invalidate_user_profile_cache
+from app.core.auth import authenticate, session_digest
+from app.core.passwords import hash_password, verify_password
 
 
 class AuthVerificationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        invalidate_user_profile_cache()
-        self.credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials="test-token")
-        self.profile = {
-            "id": "00000000-0000-0000-0000-000000000001",
-            "is_active": True,
-            "role": {"code": "admin"},
-        }
+    token = "x" * 43
 
-    @patch("app.core.auth.get_user_profile")
-    @patch("app.core.auth.verify_access_token")
-    def test_verified_user_and_profile_are_cached(self, verify_token, get_profile) -> None:
-        verify_token.return_value = {"claims": {"sub": self.profile["id"]}}
-        get_profile.return_value = self.profile
+    @patch("app.core.auth.execute", return_value=[])
+    def test_expired_or_revoked_session_returns_401(self, execute):
+        with self.assertRaises(HTTPException) as error:
+            authenticate(self.token)
+        self.assertEqual(error.exception.status_code, 401)
+        query, values = execute.call_args.args
+        self.assertIn("30 days", query)
+        self.assertIn("24 hours", query)
+        self.assertIn("password_reset_expires_at", query)
+        self.assertEqual(values, (session_digest(self.token), False))
 
-        first = get_current_user(self.credentials)
-        second = get_current_user(self.credentials)
+    def test_invalid_cookie_is_rejected(self):
+        for token in (None, "short", "x" * 42 + "%"):
+            with self.subTest(token=token), self.assertRaises(HTTPException) as error:
+                session_digest(token)
+            self.assertEqual(error.exception.status_code, 401)
 
-        self.assertEqual(first.auth_user_id, self.profile["id"])
-        self.assertEqual(second.role_code, "admin")
-        self.assertEqual(verify_token.call_count, 2)
-        self.assertEqual(get_profile.call_count, 1)
+    def profile(self, role, *, is_active=True, activity_due=False):
+        return {"id": "id1", "is_active": is_active, "role": {"code": role},
+                "must_change_password": False, "activity_due": activity_due}
 
-    @patch("app.core.auth.get_user_profile")
-    @patch("app.core.auth.verify_access_token")
-    def test_legacy_user_response_remains_supported(self, verify_token, get_profile) -> None:
-        verify_token.return_value = SimpleNamespace(
-            user=SimpleNamespace(id=self.profile["id"])
-        )
-        get_profile.return_value = self.profile
+    @patch("app.core.auth.execute")
+    def test_session_always_reloads_role_and_account_state(self, execute):
+        execute.side_effect = [[self.profile("admin")], [self.profile("viewer")],
+                               [self.profile("viewer", is_active=False)]]
+        self.assertEqual(authenticate(self.token).role_code, "admin")
+        self.assertEqual(authenticate(self.token).role_code, "viewer")
+        with self.assertRaises(HTTPException) as error:
+            authenticate(self.token)
+        self.assertEqual(error.exception.status_code, 403)
+        self.assertEqual(execute.call_count, 3)
 
-        current_user = get_current_user(self.credentials)
+    @patch("app.core.auth.execute")
+    def test_activity_is_written_only_when_due_and_does_not_leak_into_profile(self, execute):
+        execute.side_effect = [[self.profile("viewer", activity_due=True)], [self.profile("viewer")],
+                               [self.profile("viewer", activity_due=True)], []]
+        user = authenticate(self.token)
+        self.assertEqual(execute.call_count, 1)
+        self.assertNotIn("activity_due", user.profile)
+        self.assertNotIn("must_change_password", user.profile)
+        authenticate(self.token, active=True)
+        self.assertEqual(execute.call_count, 2)
+        authenticate(self.token, active=True)
+        self.assertEqual(execute.call_count, 4)
+        self.assertIn("UPDATE app_sessions SET last_activity", execute.call_args.args[0])
 
-        self.assertEqual(current_user.auth_user_id, self.profile["id"])
-
-    @patch("app.core.auth.verify_access_token")
-    def test_invalid_jwt_returns_401(self, get_claims) -> None:
-        get_claims.side_effect = AuthInvalidJwtError("invalid")
-        with self.assertRaises(HTTPException) as context:
-            get_current_user(self.credentials)
-        self.assertEqual(context.exception.status_code, 401)
-
-    @patch("app.core.auth.verify_access_token")
-    def test_retryable_auth_failure_returns_503(self, get_claims) -> None:
-        get_claims.side_effect = AuthRetryableError("temporary", 503)
-        with self.assertRaises(HTTPException) as context:
-            get_current_user(self.credentials)
-        self.assertEqual(context.exception.status_code, 503)
-
-    @patch("app.core.auth.verify_access_token")
-    def test_transport_failure_returns_503(self, get_claims) -> None:
-        get_claims.side_effect = httpx.ConnectError("temporary")
-        with self.assertRaises(HTTPException) as context:
-            get_current_user(self.credentials)
-        self.assertEqual(context.exception.status_code, 503)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_bcrypt_compatibility_requests_argon2id_rehash(self):
+        password = "合成データ synthetic"
+        legacy = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=8)).decode()
+        self.assertEqual(verify_password(password, legacy), (True, True))
+        self.assertEqual(verify_password("incorrect", legacy), (False, False))
+        current = hash_password(password)
+        self.assertTrue(current.startswith("$argon2id$"))
+        self.assertEqual(verify_password(password, current), (True, False))
